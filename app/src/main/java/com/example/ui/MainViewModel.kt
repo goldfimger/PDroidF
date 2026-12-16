@@ -71,8 +71,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _storageVolumes = MutableStateFlow<List<StorageVolumeInfo>>(emptyList())
     val storageVolumes: StateFlow<List<StorageVolumeInfo>> = _storageVolumes.asStateFlow()
 
-    private val _needsSafGrant = MutableStateFlow(false)
-    val needsSafGrant: StateFlow<Boolean> = _needsSafGrant.asStateFlow()
+    private val _needsStoragePermission = MutableStateFlow(!pdfEngine.hasAllFilesAccess())
+    val needsStoragePermission: StateFlow<Boolean> = _needsStoragePermission.asStateFlow()
 
     private val _rawExplorerEntries = MutableStateFlow<List<ExplorerEntry>>(emptyList())
 
@@ -170,63 +170,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshExplorer() {
         viewModelScope.launch {
             _storageVolumes.value = pdfEngine.detectStorageVolumes()
+            val hasFullAccess = pdfEngine.hasAllFilesAccess()
             val currentSettings = settingsRepo.settingsFlow.first()
             val root = _explorerRoot.value
             val stack = _explorerStack.value
             when (root) {
                 ExplorerRoot.WORKSPACE -> {
-                    _needsSafGrant.value = false
+                    _needsStoragePermission.value = false
                     val dir = stack.lastOrNull()?.let { File(it.second) } ?: pdfEngine.documentsDir
                     _rawExplorerEntries.value = pdfEngine.listExplorerEntries(dir)
                 }
                 ExplorerRoot.EXPORTS -> {
-                    _needsSafGrant.value = false
+                    _needsStoragePermission.value = false
                     val dir = stack.lastOrNull()?.let { File(it.second) } ?: pdfEngine.exportsDir
                     _rawExplorerEntries.value = pdfEngine.listExplorerEntries(dir)
                 }
                 ExplorerRoot.INTERNAL -> {
-                    val treeStr = currentSettings.internalTreeUri
-                    if (treeStr != null) {
-                        _needsSafGrant.value = false
-                        val parentDocId = stack.lastOrNull()?.second
-                        _rawExplorerEntries.value = runCatching {
-                            pdfEngine.listSafTreeEntries(Uri.parse(treeStr), parentDocId)
-                        }.getOrElse {
-                            _needsSafGrant.value = true
-                            emptyList()
-                        }
+                    _needsStoragePermission.value = !hasFullAccess
+                    val primaryDir = _storageVolumes.value.firstOrNull { it.isPrimary }?.directoryPath
+                        ?.let { File(it) }
+                    val targetDir = stack.lastOrNull()?.let { File(it.second) }
+                    _rawExplorerEntries.value = if (targetDir != null) {
+                        pdfEngine.listDirectDirectoryEntries(targetDir)
                     } else {
-                        _needsSafGrant.value = true
-                        val primaryDir = _storageVolumes.value.firstOrNull { it.isPrimary }?.directoryPath
-                        val targetDir = stack.lastOrNull()?.let { File(it.second) }
-                            ?: primaryDir?.let { File(it) }
-                        _rawExplorerEntries.value = if (targetDir != null) {
-                            pdfEngine.listDirectDirectoryEntries(targetDir)
-                        } else {
-                            emptyList()
-                        }
+                        pdfEngine.listInternalRootWithQuickDocs(primaryDir)
                     }
                 }
                 ExplorerRoot.EXTERNAL -> {
-                    val treeStr = currentSettings.externalTreeUri
-                    if (treeStr != null) {
-                        _needsSafGrant.value = false
-                        val parentDocId = stack.lastOrNull()?.second
-                        _rawExplorerEntries.value = runCatching {
-                            pdfEngine.listSafTreeEntries(Uri.parse(treeStr), parentDocId)
-                        }.getOrElse {
-                            _needsSafGrant.value = true
-                            emptyList()
-                        }
+                    val extDir = _storageVolumes.value.firstOrNull { it.isRemovable }?.directoryPath
+                    if (hasFullAccess && extDir != null) {
+                        _needsStoragePermission.value = false
+                        val targetDir = stack.lastOrNull()?.let { File(it.second) } ?: File(extDir)
+                        _rawExplorerEntries.value = pdfEngine.listDirectDirectoryEntries(targetDir)
                     } else {
-                        _needsSafGrant.value = true
-                        val extDir = _storageVolumes.value.firstOrNull { it.isRemovable }?.directoryPath
-                        val targetDir = stack.lastOrNull()?.let { File(it.second) }
-                            ?: extDir?.let { File(it) }
-                        _rawExplorerEntries.value = if (targetDir != null) {
-                            pdfEngine.listDirectDirectoryEntries(targetDir)
+                        val treeStr = currentSettings.externalTreeUri
+                        if (treeStr != null) {
+                            _needsStoragePermission.value = false
+                            val parentDocId = stack.lastOrNull()?.second
+                            _rawExplorerEntries.value = runCatching {
+                                pdfEngine.listSafTreeEntries(Uri.parse(treeStr), parentDocId)
+                            }.getOrElse {
+                                _needsStoragePermission.value = !hasFullAccess
+                                emptyList()
+                            }
                         } else {
-                            emptyList()
+                            _needsStoragePermission.value = !hasFullAccess
+                            val targetDir = stack.lastOrNull()?.let { File(it.second) }
+                                ?: extDir?.let { File(it) }
+                            _rawExplorerEntries.value = if (targetDir != null) {
+                                pdfEngine.listDirectDirectoryEntries(targetDir)
+                            } else {
+                                emptyList()
+                            }
                         }
                     }
                 }

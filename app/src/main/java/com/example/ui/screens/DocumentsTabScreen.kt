@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SdCard
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sort
@@ -87,14 +88,15 @@ fun DocumentsTabScreen(
     explorerStack: List<Pair<String, String>>,
     storageVolumes: List<StorageVolumeInfo>,
     externalTreeName: String?,
-    needsSafGrant: Boolean,
+    needsStoragePermission: Boolean,
     searchQuery: String,
     sortOption: SortOption,
     onSearchQueryChange: (String) -> Unit,
     onSortOptionChange: (SortOption) -> Unit,
     onExplorerRootChange: (ExplorerRoot) -> Unit,
     onExplorerFilterChange: (ExplorerFilter) -> Unit,
-    onRequestVolumeAccess: (isExternal: Boolean) -> Unit,
+    onRequestStoragePermission: () -> Unit,
+    onRefreshExplorer: () -> Unit,
     onEnterFolder: (ExplorerEntry) -> Unit,
     onNavigateUpFolder: () -> Unit,
     onOpenDocumentPreview: (PdfDocumentItem) -> Unit,
@@ -215,6 +217,14 @@ fun DocumentsTabScreen(
                     Icon(Icons.Rounded.Add, contentDescription = "Buat PDF baru")
                 }
             }
+            item {
+                IconButton(
+                    onClick = onRefreshExplorer,
+                    modifier = Modifier.testTag("refresh_explorer_button")
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Segarkan daftar file")
+                }
+            }
         }
 
         // Document-type Filter Chips (PDF, Word, Docs) + Sort
@@ -245,9 +255,8 @@ fun DocumentsTabScreen(
             }
         }
 
-        // Compact SAF Folder Grant row for Internal / External when OS scoped storage blocks non-media docs
-        if (needsSafGrant && (explorerRoot == ExplorerRoot.INTERNAL || explorerRoot == ExplorerRoot.EXTERNAL)) {
-            val isExt = explorerRoot == ExplorerRoot.EXTERNAL
+        // Direct All-Files-Access prompt (opens System toggle; never forces creating a new folder)
+        if (needsStoragePermission && (explorerRoot == ExplorerRoot.INTERNAL || explorerRoot == ExplorerRoot.EXTERNAL)) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.secondaryContainer,
@@ -263,22 +272,18 @@ fun DocumentsTabScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = if (isExt) {
-                            "Pilih folder/kartu SD eksternal untuk melihat PDF, Word & Docs"
-                        } else {
-                            "Izinkan folder Internal (mis. Download / Documents)"
-                        },
+                        text = "Aktifkan izin akses penyimpanan agar seluruh folder & file PDF, Word, dan Docs tampil langsung",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.weight(1f)
                     )
                     Spacer(Modifier.width(8.dp))
                     Button(
-                        onClick = { onRequestVolumeAccess(isExt) },
+                        onClick = onRequestStoragePermission,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         modifier = Modifier.testTag("grant_storage_access_button")
                     ) {
-                        Text("Pilih Folder", maxLines = 1)
+                        Text("Izinkan Storage", maxLines = 1)
                     }
                 }
             }
@@ -347,7 +352,11 @@ fun DocumentsTabScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 24.dp)
             ) {
-                items(entries, key = { it.id }) { entry ->
+                items(
+                    items = entries,
+                    key = { it.id },
+                    contentType = { if (it.isDirectory) "dir" else "doc" }
+                ) { entry ->
                     if (entry.isDirectory) {
                         Card(
                             shape = RoundedCornerShape(18.dp),

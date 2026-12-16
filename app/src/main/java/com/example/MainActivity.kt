@@ -46,6 +46,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
@@ -123,7 +125,7 @@ private fun PDroidFApp(viewModel: MainViewModel) {
     val explorerFilter by viewModel.explorerFilter.collectAsStateWithLifecycle()
     val explorerStack by viewModel.explorerStack.collectAsStateWithLifecycle()
     val storageVolumes by viewModel.storageVolumes.collectAsStateWithLifecycle()
-    val needsSafGrant by viewModel.needsSafGrant.collectAsStateWithLifecycle()
+    val needsStoragePermission by viewModel.needsStoragePermission.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val sortOption by viewModel.sortOption.collectAsStateWithLifecycle()
     val savedSignatures by viewModel.savedSignatures.collectAsStateWithLifecycle()
@@ -136,7 +138,10 @@ private fun PDroidFApp(viewModel: MainViewModel) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showCreatePdfDialog by remember { mutableStateOf(false) }
     var docPendingUnlockForOp by remember { mutableStateOf<Pair<PdfDocumentItem, String>?>(null) }
-    var pendingGrantIsExternal by remember { mutableStateOf(false) }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshExplorer()
+    }
 
     val openDocLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -146,13 +151,10 @@ private fun PDroidFApp(viewModel: MainViewModel) {
         }
     }
 
-    val volumeTreeLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+    val storagePermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        val uri = result.data?.data
-        if (uri != null) {
-            viewModel.mountStorageTree(pendingGrantIsExternal, uri)
-        }
+    ) {
+        viewModel.refreshExplorer()
     }
 
     val pickImageForOcrLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
@@ -252,19 +254,23 @@ private fun PDroidFApp(viewModel: MainViewModel) {
                                         explorerStack = explorerStack,
                                         storageVolumes = storageVolumes,
                                         externalTreeName = settings.externalTreeName,
-                                        needsSafGrant = needsSafGrant,
+                                        needsStoragePermission = needsStoragePermission,
                                         searchQuery = searchQuery,
                                         sortOption = sortOption,
                                         onSearchQueryChange = viewModel::setSearchQuery,
                                         onSortOptionChange = viewModel::setSortOption,
                                         onExplorerRootChange = viewModel::setExplorerRoot,
                                         onExplorerFilterChange = viewModel::setExplorerFilter,
-                                        onRequestVolumeAccess = { isExternal ->
-                                            pendingGrantIsExternal = isExternal
-                                            volumeTreeLauncher.launch(
-                                                viewModel.pdfEngine.createOpenTreeIntentForVolume(isExternal)
-                                            )
+                                        onRequestStoragePermission = {
+                                            runCatching {
+                                                storagePermissionLauncher.launch(
+                                                    viewModel.pdfEngine.createAllFilesAccessIntent()
+                                                )
+                                            }.onFailure {
+                                                viewModel.postMessage("Tidak dapat membuka pengaturan izin penyimpanan.")
+                                            }
                                         },
+                                        onRefreshExplorer = viewModel::refreshExplorer,
                                         onEnterFolder = viewModel::enterFolder,
                                         onNavigateUpFolder = viewModel::navigateUpFolder,
                                         onOpenDocumentPreview = { doc ->

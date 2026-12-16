@@ -4,8 +4,8 @@ import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -273,8 +273,17 @@ fun WordDocsPreviewScreen(
                 .padding(innerPadding)
                 .background(MaterialTheme.colorScheme.surfaceContainerLowest)
                 .pointerInput(Unit) {
-                    detectTransformGestures { _, _, gestureZoom, _ ->
-                        zoom = (zoom * gestureZoom).coerceIn(0.5f, 3.0f)
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.changes.count { it.pressed } >= 2) {
+                                val zoomChange = event.calculateZoom()
+                                if (zoomChange != 1f) {
+                                    zoom = (zoom * zoomChange).coerceIn(0.5f, 3.0f)
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                        }
                     }
                 }
                 .pointerInput(isFullscreen) {

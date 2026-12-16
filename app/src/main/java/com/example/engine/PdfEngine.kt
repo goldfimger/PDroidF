@@ -13,7 +13,9 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.util.Xml
 import com.example.model.DocFileType
 import com.example.model.ExplorerEntry
@@ -62,8 +64,14 @@ class PdfWrongPasswordException : Exception("Kata sandi salah.")
 
 class PdfEngine(private val context: Context) {
     private val initMutex = Mutex()
+    private val renderMutex = Mutex()
     @Volatile
     private var initialized = false
+
+    private var cachedRenderPath: String? = null
+    private var cachedRenderModified: Long = -1L
+    private var cachedPfd: ParcelFileDescriptor? = null
+    private var cachedNativeRenderer: PdfRenderer? = null
 
     val documentsDir: File by lazy {
         File(context.filesDir, "documents").apply { mkdirs() }
@@ -177,7 +185,6 @@ class PdfEngine(private val context: Context) {
     }
 
     suspend fun listExplorerEntries(directory: File): List<ExplorerEntry> = withContext(Dispatchers.IO) {
-        ensureInit()
         val children = directory.listFiles().orEmpty()
         children.mapNotNull { file ->
             if (file.isDirectory && !file.name.startsWith(".")) {
@@ -189,7 +196,7 @@ class PdfEngine(private val context: Context) {
                     lastModified = file.lastModified()
                 )
             } else if (file.isFile && isSupportedDocExt(file.extension)) {
-                val docItem = fileToDocItem(file)
+                val docItem = fileToDocItem(file, fastFolderScan = true)
                 ExplorerEntry(
                     id = docItem.id,
                     name = docItem.name,
@@ -207,7 +214,6 @@ class PdfEngine(private val context: Context) {
 
     suspend fun listSafTreeEntries(treeUri: Uri, parentDocumentId: String? = null): List<ExplorerEntry> =
         withContext(Dispatchers.IO) {
-            ensureInit()
             val targetDocId = parentDocumentId ?: DocumentsContract.getTreeDocumentId(treeUri)
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, targetDocId)
             val projection = arrayOf(
@@ -330,12 +336,164 @@ class PdfEngine(private val context: Context) {
         return Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
     }
 
+    fun hasAllFilesAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
+
+    fun createAllFilesAccessIntent(): Intent {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val appIntent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            )
+            if (appIntent.resolveActivity(context.packageManager) != null) {
+                return appIntent
+            }
+            return Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+        }
+        return Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+    }
+
     suspend fun listDirectDirectoryEntries(directory: File): List<ExplorerEntry> = withContext(Dispatchers.IO) {
-        ensureInit()
         if (!directory.exists() || !directory.isDirectory || !directory.canRead()) {
             return@withContext emptyList()
         }
         listExplorerEntries(directory)
+    }
+
+    suspend fun listInternalRootWithQuickDocs(primaryDir: File?): List<ExplorerEntry> =
+        withContext(Dispatchers.IO) {
+            val resultMap = LinkedHashMap<String, ExplorerEntry>()
+
+            // 1. Folders & direct files in primary internal root (/storage/emulated/0)
+            if (primaryDir != null && primaryDir.exists() && primaryDir.canRead()) {
+                listExplorerEntries(primaryDir).forEach { entry ->
+                    resultMap[entry.id] = entry
+                }
+                // 2. Also surface PDF/Word/Docs files inside Download & Documents right at top-level so files appear immediately
+                listOf("Download", "Downloads", "Documents").forEach { subName ->
+                    val sub = File(primaryDir, subName)
+                    if (sub.exists() && sub.isDirectory && sub.canRead()) {
+                        sub.listFiles().orEmpty()
+                            .filter { it.isFile && isSupportedDocExt(it.extension) }
+                            .take(40)
+                            .forEach { f ->
+                                val item = fileToDocItem(f, fastFolderScan = true)
+                                resultMap.putIfAbsent(
+                                    item.id,
+                                    ExplorerEntry(
+                                        id = item.id,
+                                        name = item.name,
+                                        isDirectory = false,
+                                        path = item.path,
+                                        sizeBytes = item.sizeBytes,
+                                        lastModified = item.lastModified,
+                                        documentItem = item
+                                    )
+                                )
+                            }
+                    }
+                }
+            }
+
+            // 3. Fallback MediaStore indexed docs (works even before permission on some devices)
+            queryMediaStoreDocuments().forEach { entry ->
+                resultMap.putIfAbsent(entry.id, entry)
+            }
+
+            // 4. Always include workspace docs so explorer always shows ready-to-open files
+            listExplorerEntries(documentsDir)
+                .filter { !it.isDirectory }
+                .forEach { entry ->
+                    resultMap.putIfAbsent(entry.id, entry)
+                }
+
+            resultMap.values.toList()
+        }
+
+    private fun queryMediaStoreDocuments(): List<ExplorerEntry> {
+        val entries = mutableListOf<ExplorerEntry>()
+        val uri = MediaStore.Files.getContentUri("external")
+        val projection = mutableListOf(
+            MediaStore.Files.FileColumns._ID,
+            MediaStore.Files.FileColumns.DISPLAY_NAME,
+            MediaStore.Files.FileColumns.MIME_TYPE,
+            MediaStore.Files.FileColumns.SIZE,
+            MediaStore.Files.FileColumns.DATE_MODIFIED
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            projection.add(MediaStore.Files.FileColumns.RELATIVE_PATH)
+        }
+        @Suppress("DEPRECATION")
+        projection.add(MediaStore.Files.FileColumns.DATA)
+
+        runCatching {
+            context.contentResolver.query(
+                uri,
+                projection.toTypedArray(),
+                null,
+                null,
+                "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndex(MediaStore.Files.FileColumns._ID)
+                val nameCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                val mimeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
+                val sizeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
+                val modCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
+                val dataCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
+                var count = 0
+                while (cursor.moveToNext() && count < 80) {
+                    val name = if (nameCol >= 0) cursor.getString(nameCol) else null
+                    val dataPath = if (dataCol >= 0) cursor.getString(dataCol) else null
+                    val fileName = name ?: dataPath?.substringAfterLast('/') ?: continue
+                    val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    val mime = if (mimeCol >= 0) cursor.getString(mimeCol) ?: "" else ""
+                    if (!isSupportedDocExt(ext) && !isSupportedDocMime(mime)) continue
+
+                    val rowId = if (idCol >= 0) cursor.getLong(idCol) else continue
+                    val contentUri = android.content.ContentUris.withAppendedId(uri, rowId)
+                    val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
+                    val modSec = if (modCol >= 0 && !cursor.isNull(modCol)) cursor.getLong(modCol) else 0L
+                    val lastMod = modSec * 1000L
+                    val fileType = classifyFileType(ext, mime)
+
+                    val directFile = dataPath?.let { File(it) }?.takeIf { it.exists() && it.canRead() }
+                    val item = if (directFile != null) {
+                        fileToDocItem(directFile, fastFolderScan = true)
+                    } else {
+                        PdfDocumentItem(
+                            id = contentUri.toString(),
+                            name = fileName,
+                            path = dataPath ?: fileName,
+                            sizeBytes = size,
+                            lastModified = lastMod,
+                            pageCount = 1,
+                            isEncrypted = false,
+                            fileType = fileType,
+                            uriString = contentUri.toString()
+                        )
+                    }
+                    entries.add(
+                        ExplorerEntry(
+                            id = item.id,
+                            name = item.name,
+                            isDirectory = false,
+                            path = item.path,
+                            uriString = item.uriString,
+                            sizeBytes = item.sizeBytes,
+                            lastModified = item.lastModified,
+                            documentItem = item
+                        )
+                    )
+                    count++
+                }
+            }
+        }
+        return entries
     }
 
     suspend fun copySafPdfToWorkspaceForEditing(item: PdfDocumentItem): Result<File> =
@@ -396,12 +554,17 @@ class PdfEngine(private val context: Context) {
                     clean
                 }
                 if (item.uriString != null) {
-                    val renamedUri = DocumentsContract.renameDocument(
-                        context.contentResolver,
-                        Uri.parse(item.uriString),
-                        targetName
-                    ) ?: error("Folder perangkat menolak perubahan nama.")
-                    resolveDisplayName(renamedUri) ?: targetName
+                    val uri = Uri.parse(item.uriString)
+                    if (DocumentsContract.isDocumentUri(context, uri)) {
+                        val renamedUri = DocumentsContract.renameDocument(
+                            context.contentResolver,
+                            uri,
+                            targetName
+                        ) ?: error("Folder perangkat menolak perubahan nama.")
+                        resolveDisplayName(renamedUri) ?: targetName
+                    } else {
+                        error("Izinkan akses penyimpanan penuh untuk mengubah nama berkas ini.")
+                    }
                 } else {
                     renameDocument(File(item.path), targetName).getOrThrow().name
                 }
@@ -411,20 +574,25 @@ class PdfEngine(private val context: Context) {
     suspend fun deleteExplorerItem(item: PdfDocumentItem): Boolean = withContext(Dispatchers.IO) {
         if (item.uriString != null) {
             runCatching {
-                DocumentsContract.deleteDocument(context.contentResolver, Uri.parse(item.uriString))
+                val uri = Uri.parse(item.uriString)
+                if (DocumentsContract.isDocumentUri(context, uri)) {
+                    DocumentsContract.deleteDocument(context.contentResolver, uri)
+                } else {
+                    context.contentResolver.delete(uri, null, null) > 0
+                }
             }.getOrDefault(false)
         } else {
             deleteDocument(File(item.path))
         }
     }
 
-    private fun fileToDocItem(file: File): PdfDocumentItem {
+    private fun fileToDocItem(file: File, fastFolderScan: Boolean = false): PdfDocumentItem {
         val ext = file.extension.lowercase(Locale.ROOT)
         val fileType = classifyFileType(ext, "")
         var pageCount = 1
         var isEncrypted = false
         if (fileType == DocFileType.PDF) {
-            val quickInfo = inspectPdfMetadata(file)
+            val quickInfo = inspectPdfMetadata(file, fastFolderScan)
             pageCount = quickInfo.first
             isEncrypted = quickInfo.second
         }
@@ -456,7 +624,7 @@ class PdfEngine(private val context: Context) {
         else -> DocFileType.IMAGE
     }
 
-    private fun inspectPdfMetadata(file: File): Pair<Int, Boolean> {
+    private fun inspectPdfMetadata(file: File, fastFolderScan: Boolean = false): Pair<Int, Boolean> {
         return try {
             ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { renderer ->
@@ -466,6 +634,9 @@ class PdfEngine(private val context: Context) {
         } catch (_: SecurityException) {
             1 to true
         } catch (_: Exception) {
+            if (fastFolderScan) {
+                return 1 to false
+            }
             try {
                 PDDocument.load(file).use { doc ->
                     doc.numberOfPages to doc.isEncrypted
@@ -650,8 +821,58 @@ class PdfEngine(private val context: Context) {
         file.exists() && file.delete()
     }
 
+    suspend fun closeRenderSession() {
+        renderMutex.withLock {
+            closeRenderSessionLocked()
+        }
+    }
+
+    private fun closeRenderSessionLocked() {
+        runCatching { cachedNativeRenderer?.close() }
+        runCatching { cachedPfd?.close() }
+        cachedNativeRenderer = null
+        cachedPfd = null
+        cachedRenderPath = null
+        cachedRenderModified = -1L
+    }
+
+    private fun acquireNativeRendererLocked(file: File): PdfRenderer {
+        val path = file.absolutePath
+        val mod = file.lastModified()
+        val existing = cachedNativeRenderer
+        if (existing != null && cachedRenderPath == path && cachedRenderModified == mod) {
+            return existing
+        }
+        closeRenderSessionLocked()
+        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        return try {
+            val renderer = PdfRenderer(pfd)
+            cachedPfd = pfd
+            cachedNativeRenderer = renderer
+            cachedRenderPath = path
+            cachedRenderModified = mod
+            renderer
+        } catch (t: Throwable) {
+            runCatching { pfd.close() }
+            throw t
+        }
+    }
+
     suspend fun getPageCount(file: File, password: String?): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
+            if (password.isNullOrEmpty()) {
+                try {
+                    return@runCatching renderMutex.withLock {
+                        acquireNativeRendererLocked(file).pageCount
+                    }
+                } catch (_: SecurityException) {
+                    closeRenderSession()
+                    throw PdfPasswordRequiredException()
+                } catch (_: Exception) {
+                    closeRenderSession()
+                    // Fall back to PDFBox
+                }
+            }
             ensureInit()
             loadPdfDocument(file, password).use { it.numberOfPages }
         }
@@ -661,36 +882,61 @@ class PdfEngine(private val context: Context) {
         file: File,
         pageIndex: Int,
         password: String?,
-        renderScale: Float = 2.0f
+        renderScale: Float = 1.6f,
+        maxWidthPx: Int = 1280,
+        preferHardwareBitmap: Boolean = false
     ): Result<Bitmap> = withContext(Dispatchers.IO) {
         runCatching {
-            ensureInit()
             if (password.isNullOrEmpty()) {
                 try {
-                    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                        PdfRenderer(pfd).use { renderer ->
-                            if (pageIndex < 0 || pageIndex >= renderer.pageCount) {
-                                error("Halaman di luar jangkauan.")
+                    return@runCatching renderMutex.withLock {
+                        val renderer = acquireNativeRendererLocked(file)
+                        if (pageIndex < 0 || pageIndex >= renderer.pageCount) {
+                            error("Halaman di luar jangkauan.")
+                        }
+                        renderer.openPage(pageIndex).use { page ->
+                            val rawW = max(1, (page.width * renderScale).toInt())
+                            val cappedW = min(rawW, maxWidthPx)
+                            val effectiveScale = cappedW.toFloat() / max(1, page.width)
+                            val width = max(1, (page.width * effectiveScale).toInt())
+                            val height = max(1, (page.height * effectiveScale).toInt())
+                            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                            Canvas(bitmap).drawColor(Color.WHITE)
+                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            if (preferHardwareBitmap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                val gpuBmp = runCatching {
+                                    bitmap.copy(Bitmap.Config.HARDWARE, false)
+                                }.getOrNull()
+                                if (gpuBmp != null) {
+                                    bitmap.recycle()
+                                    return@use gpuBmp
+                                }
                             }
-                            renderer.openPage(pageIndex).use { page ->
-                                val width = max(1, (page.width * renderScale).toInt())
-                                val height = max(1, (page.height * renderScale).toInt())
-                                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                                Canvas(bitmap).drawColor(Color.WHITE)
-                                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                return@runCatching bitmap
-                            }
+                            bitmap
                         }
                     }
                 } catch (_: SecurityException) {
+                    closeRenderSession()
                     throw PdfPasswordRequiredException()
                 } catch (_: Exception) {
+                    closeRenderSession()
                     // Fall through to PDFBox so encrypted or non-standard PDFs are handled accurately
                 }
             }
+            ensureInit()
             loadPdfDocument(file, password).use { doc ->
                 val pdfRenderer = PDFRenderer(doc)
-                pdfRenderer.renderImage(pageIndex, renderScale, ImageType.RGB)
+                val rendered = pdfRenderer.renderImage(pageIndex, min(renderScale, 1.5f), ImageType.RGB)
+                if (preferHardwareBitmap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val gpuBmp = runCatching {
+                        rendered.copy(Bitmap.Config.HARDWARE, false)
+                    }.getOrNull()
+                    if (gpuBmp != null) {
+                        rendered.recycle()
+                        return@runCatching gpuBmp
+                    }
+                }
+                rendered
             }
         }
     }

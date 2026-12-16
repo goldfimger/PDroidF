@@ -8,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -96,6 +97,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
@@ -283,33 +286,25 @@ fun PdfEditorScreen(
     }
 
     val scrollListState = rememberLazyListState()
-    val pageCache = remember(filePath, currentPassword, renderVersion) { mutableStateMapOf<Int, Bitmap>() }
+    val pageCache = remember(filePath, currentPassword, renderVersion) { mutableStateMapOf<Int, ImageBitmap>() }
     var scrollToPageTrigger by remember { mutableIntStateOf(0) }
 
-    // Load page count + current page bitmap (Edit mode uses single-page bitmap; Preview/Reading renders lazily in LazyColumn)
-    LaunchedEffect(filePath, currentPage, currentPassword, renderVersion, viewerMode) {
-        isLoadingPage = true
+    DisposableEffect(filePath) {
+        onDispose {
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                pdfEngine.closeRenderSession()
+            }
+        }
+    }
+
+    // Load page count once per document / password / edit version (never on scroll!)
+    LaunchedEffect(filePath, currentPassword, renderVersion) {
         val countResult = pdfEngine.getPageCount(file, currentPassword)
         countResult.onSuccess { count ->
             pageCount = count
             val safePage = currentPage.coerceIn(0, (count - 1).coerceAtLeast(0))
             if (safePage != currentPage) currentPage = safePage
             needsPasswordPrompt = false
-            if (viewerMode == ViewerMode.EDIT) {
-                pdfEngine.renderPageBitmap(file, safePage, currentPassword, 2.0f)
-                    .onSuccess { bmp ->
-                        pageBitmap = bmp
-                        pageCache[safePage] = bmp
-                    }
-                    .onFailure { err ->
-                        if (err is PdfPasswordRequiredException || err is PdfWrongPasswordException) {
-                            passwordPromptMessage = err.message ?: "Masukkan kata sandi."
-                            needsPasswordPrompt = true
-                        } else {
-                            onShowMessage(err.message ?: "Gagal merender halaman.")
-                        }
-                    }
-            }
         }.onFailure { err ->
             if (err is PdfPasswordRequiredException || err is PdfWrongPasswordException) {
                 passwordPromptMessage = err.message ?: "Masukkan kata sandi."
@@ -318,7 +313,32 @@ fun PdfEditorScreen(
                 onShowMessage(err.message ?: "Gagal membuka dokumen PDF.")
             }
         }
-        isLoadingPage = false
+        if (viewerMode != ViewerMode.EDIT) {
+            isLoadingPage = false
+        }
+    }
+
+    // Render single-page bitmap only when in Edit Mode
+    LaunchedEffect(filePath, currentPage, currentPassword, renderVersion, viewerMode) {
+        if (viewerMode == ViewerMode.EDIT) {
+            isLoadingPage = true
+            val safePage = currentPage.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+            pdfEngine.renderPageBitmap(file, safePage, currentPassword, 2.0f, maxWidthPx = 1680)
+                .onSuccess { bmp ->
+                    pageBitmap = bmp
+                    pageCache[safePage] = bmp.asImageBitmap()
+                    needsPasswordPrompt = false
+                }
+                .onFailure { err ->
+                    if (err is PdfPasswordRequiredException || err is PdfWrongPasswordException) {
+                        passwordPromptMessage = err.message ?: "Masukkan kata sandi."
+                        needsPasswordPrompt = true
+                    } else {
+                        onShowMessage(err.message ?: "Gagal merender halaman.")
+                    }
+                }
+            isLoadingPage = false
+        }
     }
 
     // Keep currentPage synced with scroll position in Preview & Reading modes
@@ -760,41 +780,71 @@ fun PdfEditorScreen(
                             .fillMaxHeight()
                             .testTag("pdf_scroll_pages")
                     ) {
-                        items(count = pageCount, key = { it }) { pageIdx ->
-                            val cachedBmp = pageCache[pageIdx]
+                        items(
+                            count = pageCount,
+                            key = { it },
+                            contentType = { "pdf_page" }
+                        ) { pageIdx ->
+                            val cachedImg = pageCache[pageIdx]
                             LaunchedEffect(filePath, pageIdx, currentPassword, renderVersion) {
                                 if (pageCache[pageIdx] == null) {
-                                    pdfEngine.renderPageBitmap(file, pageIdx, currentPassword, 1.8f)
-                                        .onSuccess { bmp ->
-                                            if (pageCache.size > 10) {
-                                                val farthestKey = pageCache.keys.maxByOrNull {
-                                                    kotlin.math.abs(it - pageIdx)
-                                                }
-                                                if (farthestKey != null && farthestKey != pageIdx) {
-                                                    pageCache.remove(farthestKey)
-                                                }
+                                    pdfEngine.renderPageBitmap(
+                                        file = file,
+                                        pageIndex = pageIdx,
+                                        password = currentPassword,
+                                        renderScale = 1.5f,
+                                        maxWidthPx = 1200,
+                                        preferHardwareBitmap = true
+                                    ).onSuccess { bmp ->
+                                        if (pageCache.size >= 8) {
+                                            val farthestKey = pageCache.keys.maxByOrNull {
+                                                kotlin.math.abs(it - pageIdx)
                                             }
-                                            pageCache[pageIdx] = bmp
+                                            if (farthestKey != null && farthestKey != pageIdx) {
+                                                pageCache.remove(farthestKey)
+                                            }
                                         }
+                                        pageCache[pageIdx] = bmp.asImageBitmap()
+                                    }
+                                }
+                                // Gently prefetch next page into GPU bitmap cache
+                                val nextIdx = pageIdx + 1
+                                if (nextIdx < pageCount && pageCache[nextIdx] == null) {
+                                    pdfEngine.renderPageBitmap(
+                                        file = file,
+                                        pageIndex = nextIdx,
+                                        password = currentPassword,
+                                        renderScale = 1.5f,
+                                        maxWidthPx = 1200,
+                                        preferHardwareBitmap = true
+                                    ).onSuccess { nextBmp ->
+                                        if (pageCache.size < 8) {
+                                            pageCache[nextIdx] = nextBmp.asImageBitmap()
+                                        }
+                                    }
                                 }
                             }
 
-                            val aspectRatio = if (cachedBmp != null && cachedBmp.height > 0) {
-                                cachedBmp.width.toFloat() / cachedBmp.height.toFloat()
+                            val aspectRatio = if (cachedImg != null && cachedImg.height > 0) {
+                                cachedImg.width.toFloat() / cachedImg.height.toFloat()
                             } else {
                                 1f / 1.414f
                             }
 
                             Card(
-                                elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier
                                     .width(zoomedPageWidth)
                                     .aspectRatio(aspectRatio)
+                                    .graphicsLayer {
+                                        compositingStrategy = CompositingStrategy.Offscreen
+                                    }
                             ) {
-                                if (cachedBmp != null) {
+                                if (cachedImg != null) {
                                     Image(
-                                        bitmap = cachedBmp.asImageBitmap(),
+                                        bitmap = cachedImg,
                                         contentDescription = "Halaman PDF ${pageIdx + 1}",
                                         contentScale = ContentScale.FillBounds,
                                         modifier = Modifier.fillMaxSize()
@@ -989,9 +1039,11 @@ fun PdfEditorScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Card(
-                        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.graphicsLayer {
+                            compositingStrategy = CompositingStrategy.Offscreen
                             scaleX = zoom
                             scaleY = zoom
                             translationX = panOffset.x
