@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">PDroidF</string>
+    <string name="tab_documents">Dokumen</string>
+    <string name="tab_tools">Alat</string>
+    <string name="tab_about">Tentang</string>
+    <string name="developer_name">Goldfimger</string>
+    <string name="github_handle">@goldfimger</string>
+    <string name="github_url">https://github.com/goldfimger</string>
+    <string name="action_delete">Hapus</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_info">Info</string>
+</resources>

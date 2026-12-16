@@ -1,0 +1,6 @@
+{
+  "name": "PDroidF",
+  "description": "Material You PDF editor with text editing, digital signatures, camera scanner, OCR, password protection, and Word/image conversion.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
