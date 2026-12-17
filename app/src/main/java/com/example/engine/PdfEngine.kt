@@ -41,6 +41,8 @@ import com.tom_roush.pdfbox.rendering.ImageType
 import com.tom_roush.pdfbox.rendering.PDFRenderer
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -72,6 +74,7 @@ class PdfEngine(private val context: Context) {
     private var cachedRenderModified: Long = -1L
     private var cachedPfd: ParcelFileDescriptor? = null
     private var cachedNativeRenderer: PdfRenderer? = null
+    private var scratchRenderBitmap: Bitmap? = null
 
     val documentsDir: File by lazy {
         File(context.filesDir, "documents").apply { mkdirs() }
@@ -589,10 +592,10 @@ class PdfEngine(private val context: Context) {
     private fun fileToDocItem(file: File, fastFolderScan: Boolean = false): PdfDocumentItem {
         val ext = file.extension.lowercase(Locale.ROOT)
         val fileType = classifyFileType(ext, "")
-        var pageCount = 1
+        var pageCount = 0
         var isEncrypted = false
-        if (fileType == DocFileType.PDF) {
-            val quickInfo = inspectPdfMetadata(file, fastFolderScan)
+        if (!fastFolderScan && fileType == DocFileType.PDF) {
+            val quickInfo = inspectPdfMetadata(file, false)
             pageCount = quickInfo.first
             isEncrypted = quickInfo.second
         }
@@ -830,10 +833,12 @@ class PdfEngine(private val context: Context) {
     private fun closeRenderSessionLocked() {
         runCatching { cachedNativeRenderer?.close() }
         runCatching { cachedPfd?.close() }
+        runCatching { scratchRenderBitmap?.recycle() }
         cachedNativeRenderer = null
         cachedPfd = null
         cachedRenderPath = null
         cachedRenderModified = -1L
+        scratchRenderBitmap = null
     }
 
     private fun acquireNativeRendererLocked(file: File): PdfRenderer {
@@ -858,6 +863,22 @@ class PdfEngine(private val context: Context) {
         }
     }
 
+    private fun acquireScratchBitmapLocked(width: Int, height: Int): Bitmap {
+        val current = scratchRenderBitmap
+        if (current != null && !current.isRecycled && current.isMutable &&
+            current.width == width && current.height == height &&
+            current.config == Bitmap.Config.ARGB_8888
+        ) {
+            current.eraseColor(Color.WHITE)
+            return current
+        }
+        runCatching { current?.recycle() }
+        val fresh = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        fresh.eraseColor(Color.WHITE)
+        scratchRenderBitmap = fresh
+        return fresh
+    }
+
     suspend fun getPageCount(file: File, password: String?): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             if (password.isNullOrEmpty()) {
@@ -878,18 +899,63 @@ class PdfEngine(private val context: Context) {
         }
     }
 
-    suspend fun renderPageBitmap(
+    suspend fun getPageMetadataAndRatios(
         file: File,
-        pageIndex: Int,
-        password: String?,
-        renderScale: Float = 1.6f,
-        maxWidthPx: Int = 1280,
-        preferHardwareBitmap: Boolean = false
-    ): Result<Bitmap> = withContext(Dispatchers.IO) {
+        password: String?
+    ): Result<Pair<Int, List<Float>>> = withContext(Dispatchers.IO) {
         runCatching {
             if (password.isNullOrEmpty()) {
                 try {
                     return@runCatching renderMutex.withLock {
+                        val renderer = acquireNativeRendererLocked(file)
+                        val count = renderer.pageCount
+                        val maxProbe = min(count, 60)
+                        val ratios = MutableList(count) { 1f / 1.414f }
+                        for (i in 0 until maxProbe) {
+                            currentCoroutineContext().ensureActive()
+                            renderer.openPage(i).use { p ->
+                                if (p.width > 0 && p.height > 0) {
+                                    ratios[i] = p.width.toFloat() / p.height.toFloat()
+                                }
+                            }
+                        }
+                        count to ratios
+                    }
+                } catch (_: SecurityException) {
+                    closeRenderSession()
+                    throw PdfPasswordRequiredException()
+                } catch (c: kotlinx.coroutines.CancellationException) {
+                    throw c
+                } catch (_: Exception) {
+                    closeRenderSession()
+                }
+            }
+            ensureInit()
+            loadPdfDocument(file, password).use { doc ->
+                val count = doc.numberOfPages
+                val ratios = (0 until count).map { idx ->
+                    val box = doc.getPage(idx).mediaBox
+                    if (box.width > 0f && box.height > 0f) box.width / box.height else 1f / 1.414f
+                }
+                count to ratios
+            }
+        }
+    }
+
+    suspend fun renderPageBitmap(
+        file: File,
+        pageIndex: Int,
+        password: String?,
+        renderScale: Float = 1.35f,
+        maxWidthPx: Int = 960,
+        preferHardwareBitmap: Boolean = false
+    ): Result<Bitmap> = withContext(Dispatchers.IO) {
+        runCatching {
+            currentCoroutineContext().ensureActive()
+            if (password.isNullOrEmpty()) {
+                try {
+                    return@runCatching renderMutex.withLock {
+                        currentCoroutineContext().ensureActive()
                         val renderer = acquireNativeRendererLocked(file)
                         if (pageIndex < 0 || pageIndex >= renderer.pageCount) {
                             error("Halaman di luar jangkauan.")
@@ -900,33 +966,38 @@ class PdfEngine(private val context: Context) {
                             val effectiveScale = cappedW.toFloat() / max(1, page.width)
                             val width = max(1, (page.width * effectiveScale).toInt())
                             val height = max(1, (page.height * effectiveScale).toInt())
-                            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                            Canvas(bitmap).drawColor(Color.WHITE)
-                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                             if (preferHardwareBitmap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                val scratch = acquireScratchBitmapLocked(width, height)
+                                page.render(scratch, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                                 val gpuBmp = runCatching {
-                                    bitmap.copy(Bitmap.Config.HARDWARE, false)
+                                    scratch.copy(Bitmap.Config.HARDWARE, false)
                                 }.getOrNull()
                                 if (gpuBmp != null) {
-                                    bitmap.recycle()
                                     return@use gpuBmp
                                 }
                             }
+                            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                            bitmap.eraseColor(Color.WHITE)
+                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                             bitmap
                         }
                     }
                 } catch (_: SecurityException) {
                     closeRenderSession()
                     throw PdfPasswordRequiredException()
+                } catch (c: kotlinx.coroutines.CancellationException) {
+                    throw c
                 } catch (_: Exception) {
                     closeRenderSession()
                     // Fall through to PDFBox so encrypted or non-standard PDFs are handled accurately
                 }
             }
+            currentCoroutineContext().ensureActive()
             ensureInit()
             loadPdfDocument(file, password).use { doc ->
+                currentCoroutineContext().ensureActive()
                 val pdfRenderer = PDFRenderer(doc)
-                val rendered = pdfRenderer.renderImage(pageIndex, min(renderScale, 1.5f), ImageType.RGB)
+                val rendered = pdfRenderer.renderImage(pageIndex, min(renderScale, 1.4f), ImageType.RGB)
                 if (preferHardwareBitmap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     val gpuBmp = runCatching {
                         rendered.copy(Bitmap.Config.HARDWARE, false)

@@ -1,5 +1,7 @@
 package com.example.model
 
+import androidx.compose.runtime.Immutable
+
 enum class DocFileType {
     PDF,
     DOCX,
@@ -38,6 +40,7 @@ enum class SortOption(val label: String) {
     SIZE_DESC("Ukuran")
 }
 
+@Immutable
 data class StorageVolumeInfo(
     val id: String,
     val label: String,
@@ -47,6 +50,7 @@ data class StorageVolumeInfo(
     val uuid: String?
 )
 
+@Immutable
 data class PdfDocumentItem(
     val id: String,
     val name: String,
@@ -59,6 +63,7 @@ data class PdfDocumentItem(
     val uriString: String? = null
 )
 
+@Immutable
 data class ExplorerEntry(
     val id: String,
     val name: String,
@@ -70,6 +75,7 @@ data class ExplorerEntry(
     val documentItem: PdfDocumentItem? = null
 )
 
+@Immutable
 data class TextAnnotationDraft(
     val id: String,
     val pageIndex: Int,
@@ -81,6 +87,7 @@ data class TextAnnotationDraft(
     val coverBackground: Boolean = false
 )
 
+@Immutable
 data class SignaturePlacement(
     val pageIndex: Int,
     val xNorm: Float,
@@ -91,6 +98,7 @@ data class SignaturePlacement(
     val includeTimestampSeal: Boolean = true
 )
 
+@Immutable
 data class ImagePlacement(
     val pageIndex: Int,
     val xNorm: Float,
@@ -99,6 +107,7 @@ data class ImagePlacement(
     val imageFilePath: String
 )
 
+@Immutable
 data class SavedSignature(
     val id: String,
     val name: String,
@@ -106,6 +115,7 @@ data class SavedSignature(
     val createdAt: Long
 )
 
+@Immutable
 data class SearchMatch(
     val pageIndex: Int,
     val snippet: String,

@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -11,6 +12,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -35,6 +37,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -87,8 +90,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -97,7 +100,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -128,6 +131,8 @@ import com.example.model.ViewerMode
 import com.example.ui.components.PasswordPromptDialog
 import com.example.ui.components.SignaturePadDialog
 import com.example.ui.components.ZoomControlBar
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
@@ -286,7 +291,12 @@ fun PdfEditorScreen(
     }
 
     val scrollListState = rememberLazyListState()
-    val pageCache = remember(filePath, currentPassword, renderVersion) { mutableStateMapOf<Int, ImageBitmap>() }
+    val pageCache = remember(filePath, currentPassword, renderVersion) {
+        LruCache<Int, ImageBitmap>(12)
+    }
+    var pageRatios by remember(filePath, currentPassword, renderVersion) {
+        mutableStateOf<List<Float>>(emptyList())
+    }
     var scrollToPageTrigger by remember { mutableIntStateOf(0) }
 
     DisposableEffect(filePath) {
@@ -297,11 +307,12 @@ fun PdfEditorScreen(
         }
     }
 
-    // Load page count once per document / password / edit version (never on scroll!)
+    // Load page count & lightweight aspect ratios once per document / password / edit version
     LaunchedEffect(filePath, currentPassword, renderVersion) {
-        val countResult = pdfEngine.getPageCount(file, currentPassword)
-        countResult.onSuccess { count ->
+        val metaResult = pdfEngine.getPageMetadataAndRatios(file, currentPassword)
+        metaResult.onSuccess { (count, ratios) ->
             pageCount = count
+            pageRatios = ratios
             val safePage = currentPage.coerceIn(0, (count - 1).coerceAtLeast(0))
             if (safePage != currentPage) currentPage = safePage
             needsPasswordPrompt = false
@@ -323,31 +334,54 @@ fun PdfEditorScreen(
         if (viewerMode == ViewerMode.EDIT) {
             isLoadingPage = true
             val safePage = currentPage.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
-            pdfEngine.renderPageBitmap(file, safePage, currentPassword, 2.0f, maxWidthPx = 1680)
-                .onSuccess { bmp ->
-                    pageBitmap = bmp
-                    pageCache[safePage] = bmp.asImageBitmap()
-                    needsPasswordPrompt = false
+            pdfEngine.renderPageBitmap(
+                file = file,
+                pageIndex = safePage,
+                password = currentPassword,
+                renderScale = 1.9f,
+                maxWidthPx = 1440,
+                preferHardwareBitmap = true
+            ).onSuccess { bmp ->
+                pageBitmap = bmp
+                pageCache.put(safePage, bmp.asImageBitmap())
+                needsPasswordPrompt = false
+            }.onFailure { err ->
+                if (err is PdfPasswordRequiredException || err is PdfWrongPasswordException) {
+                    passwordPromptMessage = err.message ?: "Masukkan kata sandi."
+                    needsPasswordPrompt = true
+                } else {
+                    onShowMessage(err.message ?: "Gagal merender halaman.")
                 }
-                .onFailure { err ->
-                    if (err is PdfPasswordRequiredException || err is PdfWrongPasswordException) {
-                        passwordPromptMessage = err.message ?: "Masukkan kata sandi."
-                        needsPasswordPrompt = true
-                    } else {
-                        onShowMessage(err.message ?: "Gagal merender halaman.")
-                    }
-                }
+            }
             isLoadingPage = false
         }
     }
 
-    // Keep currentPage synced with scroll position in Preview & Reading modes
-    LaunchedEffect(viewerMode, scrollListState) {
+    // Keep currentPage synced with scroll position + silently prefetch neighbors ONLY when scroll settles
+    LaunchedEffect(viewerMode, scrollListState, filePath, currentPassword, renderVersion, pageCount) {
         if (viewerMode != ViewerMode.EDIT) {
-            snapshotFlow { scrollListState.firstVisibleItemIndex }
-                .collect { visibleIdx ->
+            snapshotFlow { scrollListState.isScrollInProgress to scrollListState.firstVisibleItemIndex }
+                .collectLatest { (isScrolling, visibleIdx) ->
                     if (visibleIdx in 0 until pageCount) {
                         currentPage = visibleIdx
+                    }
+                    if (!isScrolling && pageCount > 1) {
+                        delay(80)
+                        val neighbors = listOf(visibleIdx + 1, visibleIdx + 2, visibleIdx - 1)
+                        for (idx in neighbors) {
+                            if (idx in 0 until pageCount && pageCache.get(idx) == null) {
+                                pdfEngine.renderPageBitmap(
+                                    file = file,
+                                    pageIndex = idx,
+                                    password = currentPassword,
+                                    renderScale = 1.35f,
+                                    maxWidthPx = 960,
+                                    preferHardwareBitmap = true
+                                ).onSuccess { bmp ->
+                                    pageCache.put(idx, bmp.asImageBitmap())
+                                }
+                            }
+                        }
                     }
                 }
         }
@@ -713,206 +747,26 @@ fun PdfEditorScreen(
         }
     ) { innerPadding ->
         if (viewerMode != ViewerMode.EDIT) {
-            // Mode Preview & Mode Baca: Smooth continuous vertical scroll across all pages
-            val hScrollState = rememberScrollState()
-            LaunchedEffect(zoom) {
-                if (zoom <= 1.02f) {
-                    hScrollState.scrollTo(0)
-                }
-            }
-
-            BoxWithConstraints(
+            PdfContinuousScrollViewer(
+                file = file,
+                filePath = filePath,
+                currentPassword = currentPassword,
+                renderVersion = renderVersion,
+                pageCount = pageCount,
+                pageRatios = pageRatios,
+                pageCache = pageCache,
+                pdfEngine = pdfEngine,
+                scrollListState = scrollListState,
+                zoom = zoom,
+                isFullscreen = isFullscreen,
+                showFullscreenHud = showFullscreenHud,
+                onUpdateZoom = ::updateZoom,
+                onToggleFullscreenHud = { showFullscreenHud = !showFullscreenHud },
+                onExitFullscreen = { isFullscreen = false },
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
-                    .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                    .pointerInput(Unit) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                if (event.changes.count { it.pressed } >= 2) {
-                                    val zoomChange = event.calculateZoom()
-                                    if (zoomChange != 1f) {
-                                        updateZoom(zoom * zoomChange)
-                                        event.changes.forEach { it.consume() }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .pointerInput(isFullscreen) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                updateZoom(if (zoom > 1.3f) 1.0f else 2.0f)
-                            },
-                            onTap = {
-                                if (isFullscreen) {
-                                    showFullscreenHud = !showFullscreenHud
-                                }
-                            }
-                        )
-                    }
-            ) {
-                val basePadding = if (isFullscreen) 4.dp else 12.dp
-                val basePageWidth = (maxWidth - basePadding * 2).coerceAtLeast(180.dp)
-                val zoomedPageWidth = (basePageWidth * zoom).coerceAtLeast(120.dp)
-                val containerWidth = if (zoomedPageWidth + basePadding * 2 > maxWidth) {
-                    zoomedPageWidth + basePadding * 2
-                } else {
-                    maxWidth
-                }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .horizontalScroll(hScrollState, enabled = zoom > 1.02f)
-                ) {
-                    LazyColumn(
-                        state = scrollListState,
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        contentPadding = PaddingValues(
-                            horizontal = basePadding,
-                            vertical = if (isFullscreen) 8.dp else 12.dp
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier
-                            .width(containerWidth)
-                            .fillMaxHeight()
-                            .testTag("pdf_scroll_pages")
-                    ) {
-                        items(
-                            count = pageCount,
-                            key = { it },
-                            contentType = { "pdf_page" }
-                        ) { pageIdx ->
-                            val cachedImg = pageCache[pageIdx]
-                            LaunchedEffect(filePath, pageIdx, currentPassword, renderVersion) {
-                                if (pageCache[pageIdx] == null) {
-                                    pdfEngine.renderPageBitmap(
-                                        file = file,
-                                        pageIndex = pageIdx,
-                                        password = currentPassword,
-                                        renderScale = 1.5f,
-                                        maxWidthPx = 1200,
-                                        preferHardwareBitmap = true
-                                    ).onSuccess { bmp ->
-                                        if (pageCache.size >= 8) {
-                                            val farthestKey = pageCache.keys.maxByOrNull {
-                                                kotlin.math.abs(it - pageIdx)
-                                            }
-                                            if (farthestKey != null && farthestKey != pageIdx) {
-                                                pageCache.remove(farthestKey)
-                                            }
-                                        }
-                                        pageCache[pageIdx] = bmp.asImageBitmap()
-                                    }
-                                }
-                                // Gently prefetch next page into GPU bitmap cache
-                                val nextIdx = pageIdx + 1
-                                if (nextIdx < pageCount && pageCache[nextIdx] == null) {
-                                    pdfEngine.renderPageBitmap(
-                                        file = file,
-                                        pageIndex = nextIdx,
-                                        password = currentPassword,
-                                        renderScale = 1.5f,
-                                        maxWidthPx = 1200,
-                                        preferHardwareBitmap = true
-                                    ).onSuccess { nextBmp ->
-                                        if (pageCache.size < 8) {
-                                            pageCache[nextIdx] = nextBmp.asImageBitmap()
-                                        }
-                                    }
-                                }
-                            }
-
-                            val aspectRatio = if (cachedImg != null && cachedImg.height > 0) {
-                                cachedImg.width.toFloat() / cachedImg.height.toFloat()
-                            } else {
-                                1f / 1.414f
-                            }
-
-                            Card(
-                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .width(zoomedPageWidth)
-                                    .aspectRatio(aspectRatio)
-                                    .graphicsLayer {
-                                        compositingStrategy = CompositingStrategy.Offscreen
-                                    }
-                            ) {
-                                if (cachedImg != null) {
-                                    Image(
-                                        bitmap = cachedImg,
-                                        contentDescription = "Halaman PDF ${pageIdx + 1}",
-                                        contentScale = ContentScale.FillBounds,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                } else {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .background(MaterialTheme.colorScheme.surface),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Column(
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            CircularProgressIndicator(modifier = Modifier.size(28.dp))
-                                            Text(
-                                                text = "Halaman ${pageIdx + 1}",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Fullscreen floating HUD (includes Exit Fullscreen + Zoom Bar!)
-                if (isFullscreen && showFullscreenHud) {
-                    Surface(
-                        shape = RoundedCornerShape(24.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .statusBarsPadding()
-                            .padding(16.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = "Hal ${currentPage + 1}/$pageCount",
-                                style = MaterialTheme.typography.labelMedium,
-                                modifier = Modifier.padding(start = 8.dp)
-                            )
-                            IconButton(
-                                onClick = { isFullscreen = false },
-                                modifier = Modifier.testTag("exit_fullscreen_button")
-                            ) {
-                                Icon(Icons.Rounded.FullscreenExit, contentDescription = "Keluar Fullscreen")
-                            }
-                        }
-                    }
-
-                    ZoomControlBar(
-                        zoom = zoom,
-                        onZoomChange = ::updateZoom,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .navigationBarsPadding()
-                            .padding(16.dp)
-                            .fillMaxWidth()
-                    )
-                }
-            }
+            )
         } else {
         Box(
             modifier = Modifier
@@ -1039,11 +893,10 @@ fun PdfEditorScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Card(
-                        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                         border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(6.dp),
                         modifier = Modifier.graphicsLayer {
-                            compositingStrategy = CompositingStrategy.Offscreen
                             scaleX = zoom
                             scaleY = zoom
                             translationX = panOffset.x
@@ -1591,4 +1444,235 @@ private fun TextEditInputDialog(
             TextButton(onClick = onDismiss) { Text("Batal") }
         }
     )
+}
+
+@Composable
+private fun PdfContinuousScrollViewer(
+    file: File,
+    filePath: String,
+    currentPassword: String?,
+    renderVersion: Int,
+    pageCount: Int,
+    pageRatios: List<Float>,
+    pageCache: LruCache<Int, ImageBitmap>,
+    pdfEngine: PdfEngine,
+    scrollListState: LazyListState,
+    zoom: Float,
+    isFullscreen: Boolean,
+    showFullscreenHud: Boolean,
+    onUpdateZoom: (Float) -> Unit,
+    onToggleFullscreenHud: () -> Unit,
+    onExitFullscreen: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val hScrollState = rememberScrollState()
+    LaunchedEffect(zoom) {
+        if (zoom <= 1.02f && hScrollState.value != 0) {
+            hScrollState.scrollTo(0)
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } >= 2) {
+                            val zoomChange = event.calculateZoom()
+                            if (zoomChange != 1f) {
+                                onUpdateZoom(zoom * zoomChange)
+                                event.changes.forEach { it.consume() }
+                            }
+                        }
+                    }
+                }
+            }
+            .pointerInput(isFullscreen) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        onUpdateZoom(if (zoom > 1.3f) 1.0f else 2.0f)
+                    },
+                    onTap = {
+                        if (isFullscreen) {
+                            onToggleFullscreenHud()
+                        }
+                    }
+                )
+            }
+    ) {
+        val basePadding = if (isFullscreen) 4.dp else 12.dp
+        val basePageWidth = (maxWidth - basePadding * 2).coerceAtLeast(180.dp)
+        val zoomedPageWidth = (basePageWidth * zoom).coerceAtLeast(120.dp)
+        val containerWidth = if (zoomedPageWidth + basePadding * 2 > maxWidth) {
+            zoomedPageWidth + basePadding * 2
+        } else {
+            maxWidth
+        }
+
+        val outlineColor = MaterialTheme.colorScheme.outlineVariant
+        val cacheKey = "${filePath}_${currentPassword.orEmpty()}_$renderVersion"
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .horizontalScroll(hScrollState, enabled = zoom > 1.02f)
+        ) {
+            LazyColumn(
+                state = scrollListState,
+                horizontalAlignment = Alignment.CenterHorizontally,
+                contentPadding = PaddingValues(
+                    horizontal = basePadding,
+                    vertical = if (isFullscreen) 8.dp else 12.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .width(containerWidth)
+                    .fillMaxHeight()
+                    .testTag("pdf_scroll_pages")
+            ) {
+                items(
+                    count = pageCount,
+                    key = { it },
+                    contentType = { "pdf_page" }
+                ) { pageIdx ->
+                    val ratio = pageRatios.getOrElse(pageIdx) { 1f / 1.414f }
+                    PdfScrollPageItem(
+                        file = file,
+                        cacheKey = cacheKey,
+                        pageIndex = pageIdx,
+                        currentPassword = currentPassword,
+                        aspectRatio = ratio,
+                        pageCache = pageCache,
+                        pdfEngine = pdfEngine,
+                        outlineColor = outlineColor,
+                        modifier = Modifier.width(zoomedPageWidth)
+                    )
+                }
+            }
+        }
+
+        if (isFullscreen && showFullscreenHud) {
+            FullscreenPagePill(
+                scrollListState = scrollListState,
+                pageCount = pageCount,
+                outlineColor = outlineColor,
+                onExitFullscreen = onExitFullscreen,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(16.dp)
+            )
+
+            ZoomControlBar(
+                zoom = zoom,
+                onZoomChange = onUpdateZoom,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(16.dp)
+                    .fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
+private fun FullscreenPagePill(
+    scrollListState: LazyListState,
+    pageCount: Int,
+    outlineColor: Color,
+    onExitFullscreen: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(0.5.dp, outlineColor),
+        modifier = modifier
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = "Hal ${scrollListState.firstVisibleItemIndex + 1}/$pageCount",
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.padding(start = 8.dp)
+            )
+            IconButton(
+                onClick = onExitFullscreen,
+                modifier = Modifier.testTag("exit_fullscreen_button")
+            ) {
+                Icon(Icons.Rounded.FullscreenExit, contentDescription = "Keluar Fullscreen")
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfScrollPageItem(
+    file: File,
+    cacheKey: String,
+    pageIndex: Int,
+    currentPassword: String?,
+    aspectRatio: Float,
+    pageCache: LruCache<Int, ImageBitmap>,
+    pdfEngine: PdfEngine,
+    outlineColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val imgBitmap by produceState<ImageBitmap?>(
+        initialValue = pageCache.get(pageIndex),
+        key1 = cacheKey,
+        key2 = pageIndex
+    ) {
+        val existing = pageCache.get(pageIndex)
+        if (existing != null) {
+            value = existing
+            return@produceState
+        }
+        pdfEngine.renderPageBitmap(
+            file = file,
+            pageIndex = pageIndex,
+            password = currentPassword,
+            renderScale = 1.35f,
+            maxWidthPx = 960,
+            preferHardwareBitmap = true
+        ).onSuccess { bmp ->
+            val converted = bmp.asImageBitmap()
+            pageCache.put(pageIndex, converted)
+            value = converted
+        }
+    }
+
+    val effectiveRatio = imgBitmap?.let {
+        if (it.height > 0) it.width.toFloat() / it.height.toFloat() else aspectRatio
+    } ?: aspectRatio
+
+    Box(
+        modifier = modifier
+            .aspectRatio(effectiveRatio)
+            .background(Color.White)
+            .border(0.5.dp, outlineColor),
+        contentAlignment = Alignment.Center
+    ) {
+        val ready = imgBitmap
+        if (ready != null) {
+            Image(
+                bitmap = ready,
+                contentDescription = "Halaman PDF ${pageIndex + 1}",
+                contentScale = ContentScale.FillBounds,
+                filterQuality = FilterQuality.Low,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Text(
+                text = "Halaman ${pageIndex + 1}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
 }

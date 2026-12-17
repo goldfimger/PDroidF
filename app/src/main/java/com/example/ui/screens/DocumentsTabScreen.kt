@@ -363,6 +363,7 @@ fun DocumentsTabScreen(
                             colors = CardDefaults.cardColors(
                                 containerColor = MaterialTheme.colorScheme.surfaceContainer
                             ),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { onEnterFolder(entry) }
@@ -433,6 +434,7 @@ fun DocumentsTabScreen(
                             colors = CardDefaults.cardColors(
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                             ),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .combinedClickable(
@@ -471,7 +473,7 @@ fun DocumentsTabScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Spacer(Modifier.height(2.dp))
-                                    val metaPrefix = if (doc.fileType == DocFileType.PDF) {
+                                    val metaPrefix = if (doc.fileType == DocFileType.PDF && doc.pageCount > 0) {
                                         "${doc.pageCount} hal • "
                                     } else {
                                         "${doc.fileType.name} • "

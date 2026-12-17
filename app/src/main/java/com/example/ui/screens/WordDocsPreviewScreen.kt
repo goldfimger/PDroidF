@@ -21,9 +21,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
@@ -309,56 +309,76 @@ fun WordDocsPreviewScreen(
             } else {
                 val highlightBg = MaterialTheme.colorScheme.primaryContainer
                 val highlightFg = MaterialTheme.colorScheme.onPrimaryContainer
-                val annotated = remember(contentText, searchQuery) {
-                    buildAnnotatedString {
-                        val raw = contentText.ifBlank { "(Dokumen tidak berisi teks)" }
-                        append(raw)
-                        val q = searchQuery.trim()
-                        if (q.isNotEmpty()) {
-                            var start = 0
-                            while (true) {
-                                val idx = raw.indexOf(q, start, ignoreCase = true)
-                                if (idx < 0) break
-                                addStyle(
-                                    style = SpanStyle(
-                                        background = highlightBg,
-                                        color = highlightFg,
-                                        fontWeight = FontWeight.Bold
-                                    ),
-                                    start = idx,
-                                    end = idx + q.length
-                                )
-                                start = idx + q.length
-                            }
-                        }
-                    }
+                val paragraphs = remember(contentText) {
+                    val raw = contentText.ifBlank { "(Dokumen tidak berisi teks)" }
+                    raw.split(Regex("\\r?\\n")).map { it.ifEmpty { " " } }
                 }
 
-                Column(
+                LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(if (isReadingMode) 12.dp else 16.dp)
+                        .background(MaterialTheme.colorScheme.surface),
+                    contentPadding = PaddingValues(
+                        horizontal = if (isReadingMode) 16.dp else 20.dp,
+                        vertical = if (isReadingMode) 16.dp else 20.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Card(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surface
-                        ),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = annotated,
-                            style = MaterialTheme.typography.bodyLarge.copy(
-                                fontSize = (15f * zoom).sp,
-                                lineHeight = (23f * zoom).sp
-                            ),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(20.dp)
-                        )
+                    itemsIndexed(
+                        items = paragraphs,
+                        key = { idx, _ -> idx },
+                        contentType = { _, _ -> "paragraph" }
+                    ) { _, para ->
+                        val annotated = remember(para, searchQuery, highlightBg, highlightFg) {
+                            val q = searchQuery.trim()
+                            if (q.isEmpty() || !para.contains(q, ignoreCase = true)) {
+                                null
+                            } else {
+                                buildAnnotatedString {
+                                    append(para)
+                                    var start = 0
+                                    while (true) {
+                                        val idx = para.indexOf(q, start, ignoreCase = true)
+                                        if (idx < 0) break
+                                        addStyle(
+                                            style = SpanStyle(
+                                                background = highlightBg,
+                                                color = highlightFg,
+                                                fontWeight = FontWeight.Bold
+                                            ),
+                                            start = idx,
+                                            end = idx + q.length
+                                        )
+                                        start = idx + q.length
+                                    }
+                                }
+                            }
+                        }
+                        if (annotated != null) {
+                            Text(
+                                text = annotated,
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontSize = (15f * zoom).sp,
+                                    lineHeight = (23f * zoom).sp
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            Text(
+                                text = para,
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontSize = (15f * zoom).sp,
+                                    lineHeight = (23f * zoom).sp
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
-                    Spacer(Modifier.height(24.dp))
+                    item(key = "bottom_spacer") {
+                        Spacer(Modifier.height(24.dp))
+                    }
                 }
             }
 

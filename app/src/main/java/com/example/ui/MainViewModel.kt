@@ -24,12 +24,14 @@ import com.example.model.SavedSignature
 import com.example.model.SortOption
 import com.example.model.StorageVolumeInfo
 import com.example.ui.theme.ThemeMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
@@ -105,7 +107,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             SortOption.SIZE_DESC -> files.sortedByDescending { it.sizeBytes }
         }
         dirs + sortedFiles
-    }.stateIn(
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = emptyList()
@@ -126,7 +128,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             SortOption.NAME_ASC -> filtered.sortedBy { it.name.lowercase() }
             SortOption.SIZE_DESC -> filtered.sortedByDescending { it.sizeBytes }
         }
-    }.stateIn(
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = emptyList()
