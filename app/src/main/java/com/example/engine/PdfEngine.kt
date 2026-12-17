@@ -196,7 +196,8 @@ class PdfEngine(private val context: Context) {
                     name = file.name,
                     isDirectory = true,
                     path = file.absolutePath,
-                    lastModified = file.lastModified()
+                    lastModified = file.lastModified(),
+                    subtitle = "Folder"
                 )
             } else if (file.isFile && isSupportedDocExt(file.extension)) {
                 val docItem = fileToDocItem(file, fastFolderScan = true)
@@ -207,6 +208,7 @@ class PdfEngine(private val context: Context) {
                     path = docItem.path,
                     sizeBytes = docItem.sizeBytes,
                     lastModified = docItem.lastModified,
+                    subtitle = buildDocSubtitle(docItem),
                     documentItem = docItem
                 )
             } else {
@@ -250,7 +252,8 @@ class PdfEngine(private val context: Context) {
                                 isDirectory = true,
                                 path = docId,
                                 uriString = docUri.toString(),
-                                lastModified = lastMod
+                                lastModified = lastMod,
+                                subtitle = "Folder"
                             )
                         )
                     } else if (isSupportedDocExt(ext) || isSupportedDocMime(mime)) {
@@ -261,7 +264,7 @@ class PdfEngine(private val context: Context) {
                             path = docId,
                             sizeBytes = size,
                             lastModified = lastMod,
-                            pageCount = 1,
+                            pageCount = 0,
                             isEncrypted = false,
                             fileType = fileType,
                             uriString = docUri.toString()
@@ -275,6 +278,7 @@ class PdfEngine(private val context: Context) {
                                 uriString = docUri.toString(),
                                 sizeBytes = size,
                                 lastModified = lastMod,
+                                subtitle = buildDocSubtitle(item),
                                 documentItem = item
                             )
                         )
@@ -395,6 +399,7 @@ class PdfEngine(private val context: Context) {
                                         path = item.path,
                                         sizeBytes = item.sizeBytes,
                                         lastModified = item.lastModified,
+                                        subtitle = buildDocSubtitle(item),
                                         documentItem = item
                                     )
                                 )
@@ -428,18 +433,36 @@ class PdfEngine(private val context: Context) {
             MediaStore.Files.FileColumns.SIZE,
             MediaStore.Files.FileColumns.DATE_MODIFIED
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            projection.add(MediaStore.Files.FileColumns.RELATIVE_PATH)
-        }
         @Suppress("DEPRECATION")
         projection.add(MediaStore.Files.FileColumns.DATA)
+
+        val selection = "${MediaStore.Files.FileColumns.MIME_TYPE} IN (?,?,?,?,?) OR " +
+            "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ? OR " +
+            "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ? OR " +
+            "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ? OR " +
+            "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ? OR " +
+            "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ? OR " +
+            "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ?"
+        val selectionArgs = arrayOf(
+            "application/pdf",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/msword",
+            "text/plain",
+            "application/rtf",
+            "%.pdf",
+            "%.docx",
+            "%.doc",
+            "%.txt",
+            "%.rtf",
+            "%.odt"
+        )
 
         runCatching {
             context.contentResolver.query(
                 uri,
                 projection.toTypedArray(),
-                null,
-                null,
+                selection,
+                selectionArgs,
                 "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
             )?.use { cursor ->
                 val idCol = cursor.getColumnIndex(MediaStore.Files.FileColumns._ID)
@@ -474,7 +497,7 @@ class PdfEngine(private val context: Context) {
                             path = dataPath ?: fileName,
                             sizeBytes = size,
                             lastModified = lastMod,
-                            pageCount = 1,
+                            pageCount = 0,
                             isEncrypted = false,
                             fileType = fileType,
                             uriString = contentUri.toString()
@@ -489,6 +512,7 @@ class PdfEngine(private val context: Context) {
                             uriString = item.uriString,
                             sizeBytes = item.sizeBytes,
                             lastModified = item.lastModified,
+                            subtitle = buildDocSubtitle(item),
                             documentItem = item
                         )
                     )
@@ -497,6 +521,17 @@ class PdfEngine(private val context: Context) {
             }
         }
         return entries
+    }
+
+    private fun buildDocSubtitle(doc: PdfDocumentItem): String {
+        val metaPrefix = if (doc.fileType == DocFileType.PDF && doc.pageCount > 0) {
+            "${doc.pageCount} hal • "
+        } else {
+            "${doc.fileType.name} • "
+        }
+        val sizeStr = com.example.util.formatFileSize(doc.sizeBytes)
+        val dateStr = com.example.util.formatTimestamp(doc.lastModified)
+        return if (dateStr.isNotEmpty()) "$metaPrefix$sizeStr • $dateStr" else "$metaPrefix$sizeStr"
     }
 
     suspend fun copySafPdfToWorkspaceForEditing(item: PdfDocumentItem): Result<File> =

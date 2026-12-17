@@ -72,6 +72,7 @@ data class ExplorerEntry(
     val uriString: String? = null,
     val sizeBytes: Long = 0L,
     val lastModified: Long = 0L,
+    val subtitle: String = "",
     val documentItem: PdfDocumentItem? = null
 )
 

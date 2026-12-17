@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -42,8 +45,6 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -56,12 +57,15 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -76,8 +80,6 @@ import com.example.ui.components.DeleteConfirmDialog
 import com.example.ui.components.DocumentInfoDialog
 import com.example.ui.components.PasswordPromptDialog
 import com.example.ui.components.RenameDocumentDialog
-import com.example.util.formatFileSize
-import com.example.util.formatTimestamp
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -116,6 +118,17 @@ fun DocumentsTabScreen(
     var infoDoc by remember { mutableStateOf<PdfDocumentItem?>(null) }
     var lockDoc by remember { mutableStateOf<PdfDocumentItem?>(null) }
     var unlockDoc by remember { mutableStateOf<PdfDocumentItem?>(null) }
+
+    BackHandler(enabled = explorerStack.isNotEmpty()) {
+        onNavigateUpFolder()
+    }
+
+    val listState = rememberLazyListState()
+    LaunchedEffect(explorerRoot, explorerStack.size) {
+        if (listState.firstVisibleItemIndex != 0) {
+            listState.scrollToItem(0)
+        }
+    }
 
     val externalVolLabel = externalTreeName
         ?: storageVolumes.firstOrNull { it.isRemovable }?.label
@@ -347,7 +360,13 @@ fun DocumentsTabScreen(
                 }
             }
         } else {
+            val rowShape = remember { RoundedCornerShape(16.dp) }
+            val badgeShape = remember { RoundedCornerShape(12.dp) }
+            val colorScheme = MaterialTheme.colorScheme
+            val onContextOpen = remember { { doc: PdfDocumentItem -> contextDoc = doc } }
+
             LazyColumn(
+                state = listState,
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 24.dp)
@@ -358,146 +377,28 @@ fun DocumentsTabScreen(
                     contentType = { if (it.isDirectory) "dir" else "doc" }
                 ) { entry ->
                     if (entry.isDirectory) {
-                        Card(
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainer
-                            ),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onEnterFolder(entry) }
-                                .testTag("folder_card_${entry.name}")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = MaterialTheme.colorScheme.primaryContainer
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Folder,
-                                        contentDescription = "Folder ${entry.name}",
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier
-                                            .padding(10.dp)
-                                            .size(24.dp)
-                                    )
-                                }
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = entry.name,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "Folder",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
+                        ExplorerDirectoryRow(
+                            entry = entry,
+                            rowShape = rowShape,
+                            badgeShape = badgeShape,
+                            containerColor = colorScheme.surfaceContainer,
+                            badgeColor = colorScheme.primaryContainer,
+                            iconTint = colorScheme.onPrimaryContainer,
+                            subtitleColor = colorScheme.onSurfaceVariant,
+                            onEnterFolder = onEnterFolder
+                        )
                     } else {
                         val doc = entry.documentItem ?: return@items
-                        val (icon, badgeColor, iconTint) = when {
-                            doc.isEncrypted -> Triple(
-                                Icons.Rounded.Lock,
-                                MaterialTheme.colorScheme.tertiaryContainer,
-                                MaterialTheme.colorScheme.onTertiaryContainer
-                            )
-                            doc.fileType == DocFileType.PDF -> Triple(
-                                Icons.Rounded.PictureAsPdf,
-                                MaterialTheme.colorScheme.errorContainer,
-                                MaterialTheme.colorScheme.onErrorContainer
-                            )
-                            doc.fileType == DocFileType.DOCX -> Triple(
-                                Icons.Rounded.Article,
-                                MaterialTheme.colorScheme.primaryContainer,
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            else -> Triple(
-                                Icons.Rounded.Description,
-                                MaterialTheme.colorScheme.secondaryContainer,
-                                MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                        }
-
-                        Card(
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                            ),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .combinedClickable(
-                                    onClick = { onOpenDocumentPreview(doc) },
-                                    onLongClick = { contextDoc = doc }
-                                )
-                                .testTag("doc_card_${doc.name}")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = badgeColor
-                                ) {
-                                    Icon(
-                                        imageVector = icon,
-                                        contentDescription = null,
-                                        tint = iconTint,
-                                        modifier = Modifier
-                                            .padding(10.dp)
-                                            .size(24.dp)
-                                    )
-                                }
-
-                                Spacer(Modifier.width(12.dp))
-
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = doc.name,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Spacer(Modifier.height(2.dp))
-                                    val metaPrefix = if (doc.fileType == DocFileType.PDF && doc.pageCount > 0) {
-                                        "${doc.pageCount} hal • "
-                                    } else {
-                                        "${doc.fileType.name} • "
-                                    }
-                                    Text(
-                                        text = "$metaPrefix${formatFileSize(doc.sizeBytes)} • ${formatTimestamp(doc.lastModified)}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-
-                                IconButton(
-                                    onClick = { contextDoc = doc },
-                                    modifier = Modifier.testTag("doc_more_${doc.name}")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.MoreVert,
-                                        contentDescription = "Menu berkas ${doc.name}"
-                                    )
-                                }
-                            }
-                        }
+                        ExplorerDocumentRow(
+                            doc = doc,
+                            subtitle = entry.subtitle,
+                            rowShape = rowShape,
+                            badgeShape = badgeShape,
+                            containerColor = colorScheme.surfaceContainerLow,
+                            subtitleColor = colorScheme.onSurfaceVariant,
+                            onOpenDocumentPreview = onOpenDocumentPreview,
+                            onOpenMenu = onContextOpen
+                        )
                     }
                 }
             }
@@ -657,5 +558,146 @@ fun DocumentsTabScreen(
                 onUnlockDocument(doc, pw)
             }
         )
+    }
+}
+
+@Composable
+private fun ExplorerDirectoryRow(
+    entry: ExplorerEntry,
+    rowShape: RoundedCornerShape,
+    badgeShape: RoundedCornerShape,
+    containerColor: Color,
+    badgeColor: Color,
+    iconTint: Color,
+    subtitleColor: Color,
+    onEnterFolder: (ExplorerEntry) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(rowShape)
+            .background(containerColor)
+            .clickable { onEnterFolder(entry) }
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("folder_card_${entry.name}"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .background(badgeColor, badgeShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Folder,
+                contentDescription = "Folder ${entry.name}",
+                tint = iconTint,
+                modifier = Modifier.size(24.dp)
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = entry.name,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = entry.subtitle.ifEmpty { "Folder" },
+                style = MaterialTheme.typography.bodySmall,
+                color = subtitleColor
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ExplorerDocumentRow(
+    doc: PdfDocumentItem,
+    subtitle: String,
+    rowShape: RoundedCornerShape,
+    badgeShape: RoundedCornerShape,
+    containerColor: Color,
+    subtitleColor: Color,
+    onOpenDocumentPreview: (PdfDocumentItem) -> Unit,
+    onOpenMenu: (PdfDocumentItem) -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val icon = when {
+        doc.isEncrypted -> Icons.Rounded.Lock
+        doc.fileType == DocFileType.PDF -> Icons.Rounded.PictureAsPdf
+        doc.fileType == DocFileType.DOCX -> Icons.Rounded.Article
+        else -> Icons.Rounded.Description
+    }
+    val badgeColor = when {
+        doc.isEncrypted -> colors.tertiaryContainer
+        doc.fileType == DocFileType.PDF -> colors.errorContainer
+        doc.fileType == DocFileType.DOCX -> colors.primaryContainer
+        else -> colors.secondaryContainer
+    }
+    val iconTint = when {
+        doc.isEncrypted -> colors.onTertiaryContainer
+        doc.fileType == DocFileType.PDF -> colors.onErrorContainer
+        doc.fileType == DocFileType.DOCX -> colors.onPrimaryContainer
+        else -> colors.onSecondaryContainer
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(rowShape)
+            .background(containerColor)
+            .combinedClickable(
+                onClick = { onOpenDocumentPreview(doc) },
+                onLongClick = { onOpenMenu(doc) }
+            )
+            .padding(start = 14.dp, end = 4.dp, top = 10.dp, bottom = 10.dp)
+            .testTag("doc_card_${doc.name}"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .background(badgeColor, badgeShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(24.dp)
+            )
+        }
+
+        Spacer(Modifier.width(12.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = doc.name,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = subtitleColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        IconButton(
+            onClick = { onOpenMenu(doc) },
+            modifier = Modifier.testTag("doc_more_${doc.name}")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.MoreVert,
+                contentDescription = "Menu berkas ${doc.name}"
+            )
+        }
     }
 }

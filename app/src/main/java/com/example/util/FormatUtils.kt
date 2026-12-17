@@ -10,17 +10,25 @@ import java.util.Locale
 import kotlin.math.log10
 import kotlin.math.pow
 
+private val timestampFormatter = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat =
+        SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
+}
+
 fun formatFileSize(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
-    val units = arrayOf("B", "KB", "MB", "GB")
-    val digitGroups = (log10(bytes.toDouble()) / log10(1024.0)).toInt().coerceIn(0, units.lastIndex)
-    val value = bytes / 1024.0.pow(digitGroups.toDouble())
-    return String.format(Locale.getDefault(), if (digitGroups == 0) "%.0f %s" else "%.1f %s", value, units[digitGroups])
+    if (bytes < 1024L) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(Locale.getDefault(), "%.1f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return String.format(Locale.getDefault(), "%.1f MB", mb)
+    val gb = mb / 1024.0
+    return String.format(Locale.getDefault(), "%.1f GB", gb)
 }
 
 fun formatTimestamp(millis: Long): String {
-    val sdf = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
-    return sdf.format(Date(millis))
+    if (millis <= 0L) return ""
+    return timestampFormatter.get()!!.format(Date(millis))
 }
 
 fun shareFile(context: Context, file: File, mimeType: String) {

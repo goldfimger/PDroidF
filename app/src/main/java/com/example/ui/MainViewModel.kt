@@ -25,6 +25,7 @@ import com.example.model.SortOption
 import com.example.model.StorageVolumeInfo
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -152,11 +153,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _aiResult = MutableStateFlow<AiAnalysisResult?>(null)
     val aiResult: StateFlow<AiAnalysisResult?> = _aiResult.asStateFlow()
 
+    private var refreshExplorerJob: Job? = null
+
     init {
         viewModelScope.launch {
             pdfEngine.ensureStarterDocumentIfEmpty()
             _storageVolumes.value = pdfEngine.detectStorageVolumes()
-            refreshDocuments()
+            _allDocuments.value = pdfEngine.listDocuments()
             refreshExplorer()
             refreshSignatures()
         }
@@ -170,8 +173,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshExplorer() {
-        viewModelScope.launch {
-            _storageVolumes.value = pdfEngine.detectStorageVolumes()
+        refreshExplorerJob?.cancel()
+        refreshExplorerJob = viewModelScope.launch {
+            val volumes = pdfEngine.detectStorageVolumes()
+            _storageVolumes.value = volumes
             val hasFullAccess = pdfEngine.hasAllFilesAccess()
             val currentSettings = settingsRepo.settingsFlow.first()
             val root = _explorerRoot.value
