@@ -62,8 +62,8 @@
 Repositori ini sudah dilengkapi alur kerja CI di `.github/workflows/android-build.yml` yang berjalan otomatis saat `push` ke branch `main`/`master` atau dijalankan manual melalui tab **Actions → Build PDroidF Android APK**:
 1. Menggunakan **JDK 21** (Temurin) dan **Gradle 9.3.1**.
 2. Menyiapkan `debug.keystore` dari `debug.keystore.base64` dan `.env` dari `.env.example`.
-3. Menjalankan `./gradlew assembleDebug`.
-4. Mengunggah hasil APK ke artifact **`PDroidF-debug-apk`** (`app/build/outputs/apk/debug/app-debug.apk`).
+3. Menjalankan `./gradlew assembleDebug` lalu memverifikasi integritas serta tanda tangan APK (`unzip -t` & `apksigner verify`).
+4. Mengunggah hasil ke halaman **Releases (`latest-debug`)** sebagai **`PDroidF-debug.apk`** (dapat langsung diinstal di Android tanpa ekstrak ZIP) dan **`PDroidF-debug-apk.zip`** (format PKZIP standar yang kompatibel dengan semua file manager Android), serta menyimpannya ke artifact **`PDroidF-debug-apk`**.
 
 ### Build Lokal
 ```bash

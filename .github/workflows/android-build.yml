@@ -7,6 +7,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -24,7 +27,7 @@ jobs:
       - name: Prepare debug keystore and env
         run: |
           if [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
           elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
@@ -53,8 +56,38 @@ jobs:
             gradle assembleDebug --no-daemon
           fi
 
-      - name: Upload Debug APK
+      - name: Verify APK and package standard Android-compatible ZIP
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK_PATH"
+          unzip -t "$APK_PATH"
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK_PATH"
+          fi
+          mkdir -p dist
+          cp "$APK_PATH" dist/PDroidF-debug.apk
+          zip -j -0 dist/PDroidF-debug-apk.zip dist/PDroidF-debug.apk
+          unzip -t dist/PDroidF-debug-apk.zip
+
+      - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PDroidF-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: dist/PDroidF-debug.apk
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Publish Direct APK & Compatible ZIP to GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest-debug >/dev/null 2>&1; then
+            gh release upload latest-debug dist/PDroidF-debug.apk dist/PDroidF-debug-apk.zip --clobber
+          else
+            gh release create latest-debug dist/PDroidF-debug.apk dist/PDroidF-debug-apk.zip \
+              --title "PDroidF Latest Debug APK" \
+              --notes "Unduh langsung PDroidF-debug.apk atau ekstrak PDroidF-debug-apk.zip (format PKZIP standar yang kompatibel dengan semua file manager Android)." \
+              --prerelease
+          fi
