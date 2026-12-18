@@ -26,6 +26,7 @@ import com.example.model.StorageVolumeInfo
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -154,11 +155,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val aiResult: StateFlow<AiAnalysisResult?> = _aiResult.asStateFlow()
 
     private var refreshExplorerJob: Job? = null
+    private var lastExplorerRefreshMs: Long = 0L
 
     init {
         viewModelScope.launch {
             pdfEngine.ensureStarterDocumentIfEmpty()
-            _storageVolumes.value = pdfEngine.detectStorageVolumes()
+            val volumes = withContext(Dispatchers.IO) { pdfEngine.detectStorageVolumes() }
+            _storageVolumes.value = volumes
             _allDocuments.value = pdfEngine.listDocuments()
             refreshExplorer()
             refreshSignatures()
@@ -172,49 +175,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshExplorerIfStale() {
+        val currentHasAccess = pdfEngine.hasAllFilesAccess()
+        val prevNeedsPermission = _needsStoragePermission.value
+        val permissionChanged = (prevNeedsPermission == currentHasAccess) &&
+            (_explorerRoot.value == ExplorerRoot.INTERNAL || _explorerRoot.value == ExplorerRoot.EXTERNAL)
+        val stale = (System.currentTimeMillis() - lastExplorerRefreshMs) > 8_000L
+        if (permissionChanged || stale || _rawExplorerEntries.value.isEmpty()) {
+            refreshExplorer()
+        }
+    }
+
     fun refreshExplorer() {
         refreshExplorerJob?.cancel()
         refreshExplorerJob = viewModelScope.launch {
-            val volumes = pdfEngine.detectStorageVolumes()
-            _storageVolumes.value = volumes
+            val volumes = withContext(Dispatchers.IO) { pdfEngine.detectStorageVolumes() }
+            if (_storageVolumes.value != volumes) {
+                _storageVolumes.value = volumes
+            }
             val hasFullAccess = pdfEngine.hasAllFilesAccess()
             val currentSettings = settingsRepo.settingsFlow.first()
             val root = _explorerRoot.value
             val stack = _explorerStack.value
-            when (root) {
+            val newEntries: List<ExplorerEntry> = when (root) {
                 ExplorerRoot.WORKSPACE -> {
                     _needsStoragePermission.value = false
                     val dir = stack.lastOrNull()?.let { File(it.second) } ?: pdfEngine.documentsDir
-                    _rawExplorerEntries.value = pdfEngine.listExplorerEntries(dir)
+                    pdfEngine.listExplorerEntries(dir)
                 }
                 ExplorerRoot.EXPORTS -> {
                     _needsStoragePermission.value = false
                     val dir = stack.lastOrNull()?.let { File(it.second) } ?: pdfEngine.exportsDir
-                    _rawExplorerEntries.value = pdfEngine.listExplorerEntries(dir)
+                    pdfEngine.listExplorerEntries(dir)
                 }
                 ExplorerRoot.INTERNAL -> {
                     _needsStoragePermission.value = !hasFullAccess
-                    val primaryDir = _storageVolumes.value.firstOrNull { it.isPrimary }?.directoryPath
+                    val primaryDir = volumes.firstOrNull { it.isPrimary }?.directoryPath
                         ?.let { File(it) }
                     val targetDir = stack.lastOrNull()?.let { File(it.second) }
-                    _rawExplorerEntries.value = if (targetDir != null) {
+                    if (targetDir != null) {
                         pdfEngine.listDirectDirectoryEntries(targetDir)
                     } else {
                         pdfEngine.listInternalRootWithQuickDocs(primaryDir)
                     }
                 }
                 ExplorerRoot.EXTERNAL -> {
-                    val extDir = _storageVolumes.value.firstOrNull { it.isRemovable }?.directoryPath
+                    val extDir = volumes.firstOrNull { it.isRemovable }?.directoryPath
                     if (hasFullAccess && extDir != null) {
                         _needsStoragePermission.value = false
                         val targetDir = stack.lastOrNull()?.let { File(it.second) } ?: File(extDir)
-                        _rawExplorerEntries.value = pdfEngine.listDirectDirectoryEntries(targetDir)
+                        pdfEngine.listDirectDirectoryEntries(targetDir)
                     } else {
                         val treeStr = currentSettings.externalTreeUri
                         if (treeStr != null) {
                             _needsStoragePermission.value = false
                             val parentDocId = stack.lastOrNull()?.second
-                            _rawExplorerEntries.value = runCatching {
+                            runCatching {
                                 pdfEngine.listSafTreeEntries(Uri.parse(treeStr), parentDocId)
                             }.getOrElse {
                                 _needsStoragePermission.value = !hasFullAccess
@@ -224,7 +240,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             _needsStoragePermission.value = !hasFullAccess
                             val targetDir = stack.lastOrNull()?.let { File(it.second) }
                                 ?: extDir?.let { File(it) }
-                            _rawExplorerEntries.value = if (targetDir != null) {
+                            if (targetDir != null) {
                                 pdfEngine.listDirectDirectoryEntries(targetDir)
                             } else {
                                 emptyList()
@@ -233,6 +249,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+            if (_rawExplorerEntries.value != newEntries) {
+                _rawExplorerEntries.value = newEntries
+            }
+            lastExplorerRefreshMs = System.currentTimeMillis()
         }
     }
 

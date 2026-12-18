@@ -14,6 +14,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -32,6 +34,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -42,12 +45,14 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DocumentScanner
@@ -94,6 +99,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -106,12 +112,15 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
@@ -131,11 +140,16 @@ import com.example.model.ViewerMode
 import com.example.ui.components.PasswordPromptDialog
 import com.example.ui.components.SignaturePadDialog
 import com.example.ui.components.ZoomControlBar
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 private enum class EditorToolMode {
     VIEW,
@@ -228,10 +242,29 @@ fun PdfEditorScreen(
     var showPageTextEditor by remember { mutableStateOf(false) }
     var extractedPageText by remember { mutableStateOf("") }
 
-    // Image insert state
+    // Interactive Image overlay state
     var pendingImageCachePath by remember { mutableStateOf<String?>(null) }
-    var showImageOptionsDialog by remember { mutableStateOf(false) }
-    var imageWidthNorm by remember { mutableFloatStateOf(0.40f) }
+    var pendingImageBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    var pendingImageAspect by remember { mutableFloatStateOf(1f) }
+    var imgCenterXNorm by remember { mutableFloatStateOf(0.5f) }
+    var imgCenterYNorm by remember { mutableFloatStateOf(0.5f) }
+    var imgWidthNorm by remember { mutableFloatStateOf(0.42f) }
+    var isApplyingImage by remember { mutableStateOf(false) }
+
+    fun clearPendingImage() {
+        val oldPath = pendingImageCachePath
+        pendingImageCachePath = null
+        pendingImageBitmap = null
+        isApplyingImage = false
+        if (oldPath != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching { File(oldPath).delete() }
+            }
+        }
+        if (activeTool == EditorToolMode.PLACE_IMAGE) {
+            activeTool = EditorToolMode.VIEW
+        }
+    }
 
     val pickImageToInsertLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -240,13 +273,45 @@ fun PdfEditorScreen(
             scope.launch {
                 pdfEngine.copyImageUriToCache(uri)
                     .onSuccess { cached ->
+                        val decoded = withContext(Dispatchers.IO) {
+                            decodeScaledPreviewBitmap(cached.absolutePath, maxSide = 1280)
+                        }
+                        if (decoded == null) {
+                            withContext(Dispatchers.IO) { runCatching { cached.delete() } }
+                            onShowMessage("Gagal membaca file gambar.")
+                            return@onSuccess
+                        }
+                        val oldPath = pendingImageCachePath
+                        if (oldPath != null && oldPath != cached.absolutePath) {
+                            withContext(Dispatchers.IO) { runCatching { File(oldPath).delete() } }
+                        }
+                        val imgRatio = decoded.width.toFloat() / decoded.height.coerceAtLeast(1).toFloat()
+                        val pageRatio = pageBitmap?.let {
+                            if (it.height > 0) it.width.toFloat() / it.height.toFloat() else 0.707f
+                        } ?: 0.707f
+                        val initialW = 0.42f
+                        val maxWForHeight = (0.55f * imgRatio / pageRatio).coerceIn(0.12f, 0.75f)
                         pendingImageCachePath = cached.absolutePath
-                        imageWidthNorm = 0.40f
-                        showImageOptionsDialog = true
+                        pendingImageBitmap = decoded.asImageBitmap()
+                        pendingImageAspect = imgRatio.coerceIn(0.1f, 10f)
+                        imgWidthNorm = initialW.coerceAtMost(maxWForHeight).coerceIn(0.12f, 0.75f)
+                        imgCenterXNorm = 0.5f
+                        imgCenterYNorm = 0.5f
+                        viewerMode = ViewerMode.EDIT
+                        activeTool = EditorToolMode.PLACE_IMAGE
                     }
                     .onFailure {
                         onShowMessage(it.message ?: "Gagal memuat gambar.")
                     }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            val stale = pendingImageCachePath
+            if (stale != null) {
+                runCatching { File(stale).delete() }
             }
         }
     }
@@ -262,10 +327,10 @@ fun PdfEditorScreen(
     var showRemovePasswordDialog by remember { mutableStateOf(false) }
 
     BackHandler {
-        if (isFullscreen) {
-            isFullscreen = false
-        } else {
-            onBack()
+        when {
+            isFullscreen -> isFullscreen = false
+            activeTool == EditorToolMode.PLACE_IMAGE && pendingImageBitmap != null -> clearPendingImage()
+            else -> onBack()
         }
     }
 
@@ -431,7 +496,7 @@ fun PdfEditorScreen(
                                             ViewerMode.EDIT -> when (activeTool) {
                                                 EditorToolMode.PLACE_TEXT -> append(" • Ketuk halaman untuk Edit Teks")
                                                 EditorToolMode.PLACE_SIGNATURE -> append(" • Ketuk halaman untuk Tanda Tangan")
-                                                EditorToolMode.PLACE_IMAGE -> append(" • Ketuk halaman untuk Tambah Gambar")
+                                                EditorToolMode.PLACE_IMAGE -> append(" • Geser gambar / tarik sudut")
                                                 EditorToolMode.VIEW -> append(" • Mode Edit")
                                             }
                                         }
@@ -459,6 +524,7 @@ fun PdfEditorScreen(
                                     if (viewerMode == ViewerMode.READING) {
                                         viewerMode = ViewerMode.PREVIEW
                                     } else {
+                                        clearPendingImage()
                                         viewerMode = ViewerMode.READING
                                         activeTool = EditorToolMode.VIEW
                                     }
@@ -642,8 +708,8 @@ fun PdfEditorScreen(
                                 FilterChip(
                                     selected = activeTool == EditorToolMode.PLACE_IMAGE,
                                     onClick = {
-                                        if (activeTool == EditorToolMode.PLACE_IMAGE) {
-                                            activeTool = EditorToolMode.VIEW
+                                        if (activeTool == EditorToolMode.PLACE_IMAGE && pendingImageBitmap != null) {
+                                            clearPendingImage()
                                         } else {
                                             pickImageToInsertLauncher.launch(
                                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -768,13 +834,14 @@ fun PdfEditorScreen(
                     .padding(innerPadding)
             )
         } else {
+        var pageBoxSize by remember { mutableStateOf(IntSize.Zero) }
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .background(MaterialTheme.colorScheme.surfaceContainerLowest)
                 .onSizeChanged { viewportSize = it }
-                .pointerInput(Unit) {
+                .pointerInput(activeTool) {
                     detectTransformGestures { _, pan, gestureZoom, _ ->
                         val nextZoom = (zoom * gestureZoom).coerceIn(0.5f, 4.0f)
                         zoom = nextZoom
@@ -790,135 +857,205 @@ fun PdfEditorScreen(
                         }
                     }
                 }
-                .pointerInput(activeTool, isFullscreen, viewportSize, zoom, panOffset) {
-                    detectTapGestures(
-                        onDoubleTap = {
-                            if (activeTool == EditorToolMode.VIEW) {
-                                updateZoom(if (zoom > 1.3f) 1.0f else 2.0f)
-                            }
-                        },
-                        onTap = { tapOffset ->
-                            val cx = viewportSize.width / 2f
-                            val cy = viewportSize.height / 2f
-                            val unzoomedX = (tapOffset.x - cx - panOffset.x) / zoom + cx
-                            val unzoomedY = (tapOffset.y - cy - panOffset.y) / zoom + cy
-                            when (activeTool) {
-                                EditorToolMode.PLACE_TEXT -> {
-                                    if (viewportSize.width > 0 && viewportSize.height > 0) {
-                                        val xNorm = (unzoomedX / viewportSize.width).coerceIn(0.05f, 0.9f)
-                                        val yNorm = (unzoomedY / viewportSize.height).coerceIn(0.05f, 0.92f)
-                                        pendingTextTap = xNorm to yNorm
-                                    }
-                                }
-                                EditorToolMode.PLACE_SIGNATURE -> {
-                                    val sig = selectedSignatureForPlace
-                                    if (sig == null) {
-                                        showSignaturePad = true
-                                    } else if (viewportSize.width > 0 && viewportSize.height > 0) {
-                                        val xNorm = (unzoomedX / viewportSize.width).coerceIn(0.05f, 0.8f)
-                                        val yNorm = (unzoomedY / viewportSize.height).coerceIn(0.1f, 0.88f)
-                                        scope.launch {
-                                            pdfEngine.applySignatureToPdf(
-                                                file = file,
-                                                password = currentPassword,
-                                                placement = SignaturePlacement(
-                                                    pageIndex = currentPage,
-                                                    xNorm = xNorm,
-                                                    yNorm = yNorm,
-                                                    signatureFilePath = sig.filePath,
-                                                    signerName = "Goldfimger",
-                                                    includeTimestampSeal = true
-                                                )
-                                            ).onSuccess {
-                                                activeTool = EditorToolMode.VIEW
-                                                renderVersion++
-                                                onDocumentsChanged()
-                                                onShowMessage("Tanda tangan digital berhasil dibubuhkan.")
-                                            }.onFailure {
-                                                onShowMessage(it.message ?: "Gagal membubuhkan tanda tangan.")
-                                            }
-                                        }
-                                    }
-                                }
-                                EditorToolMode.PLACE_IMAGE -> {
-                                    val imgPath = pendingImageCachePath
-                                    if (imgPath == null) {
-                                        pickImageToInsertLauncher.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                        )
-                                    } else if (viewportSize.width > 0 && viewportSize.height > 0) {
-                                        val xNorm = (unzoomedX / viewportSize.width).coerceIn(0.05f, 0.95f)
-                                        val yNorm = (unzoomedY / viewportSize.height).coerceIn(0.05f, 0.95f)
-                                        scope.launch {
-                                            pdfEngine.applyImageToPdf(
-                                                file = file,
-                                                password = currentPassword,
-                                                placement = ImagePlacement(
-                                                    pageIndex = currentPage,
-                                                    xNorm = xNorm,
-                                                    yNorm = yNorm,
-                                                    widthNorm = imageWidthNorm,
-                                                    imageFilePath = imgPath
-                                                )
-                                            ).onSuccess {
-                                                File(imgPath).delete()
-                                                pendingImageCachePath = null
-                                                activeTool = EditorToolMode.VIEW
-                                                renderVersion++
-                                                onDocumentsChanged()
-                                                onShowMessage("Gambar berhasil ditambahkan ke PDF.")
-                                            }.onFailure {
-                                                onShowMessage(it.message ?: "Gagal menambahkan gambar.")
-                                            }
-                                        }
-                                    }
-                                }
-                                EditorToolMode.VIEW -> {
-                                    if (isFullscreen) {
-                                        showFullscreenHud = !showFullscreenHud
-                                    }
-                                }
-                            }
-                        }
-                    )
-                }
         ) {
             if (isLoadingPage && pageBitmap == null) {
                 CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
             } else if (pageBitmap != null) {
-                Box(
+                val bmp = pageBitmap!!
+                val pageAspect = if (bmp.height > 0) bmp.width.toFloat() / bmp.height.toFloat() else 0.707f
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(if (isFullscreen) 4.dp else 12.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Card(
-                        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-                        shape = RoundedCornerShape(6.dp),
-                        modifier = Modifier.graphicsLayer {
-                            scaleX = zoom
-                            scaleY = zoom
-                            translationX = panOffset.x
-                            translationY = panOffset.y
-                        }
+                    val containerAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else 1f
+                    val (pageWidthDp, pageHeightDp) = if (containerAspect > pageAspect) {
+                        (maxHeight * pageAspect) to maxHeight
+                    } else {
+                        maxWidth to (maxWidth / pageAspect)
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(pageWidthDp, pageHeightDp)
+                            .onSizeChanged { pageBoxSize = it }
+                            .graphicsLayer {
+                                scaleX = zoom
+                                scaleY = zoom
+                                translationX = panOffset.x
+                                translationY = panOffset.y
+                            }
+                            .pointerInput(activeTool, isFullscreen, pageBoxSize, currentPage, selectedSignatureForPlace) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        if (activeTool == EditorToolMode.VIEW) {
+                                            updateZoom(if (zoom > 1.3f) 1.0f else 2.0f)
+                                        }
+                                    },
+                                    onTap = { tapOffset ->
+                                        val pw = pageBoxSize.width.toFloat()
+                                        val ph = pageBoxSize.height.toFloat()
+                                        when (activeTool) {
+                                            EditorToolMode.PLACE_TEXT -> {
+                                                if (pw > 0f && ph > 0f) {
+                                                    val xNorm = (tapOffset.x / pw).coerceIn(0.05f, 0.90f)
+                                                    val yNorm = (tapOffset.y / ph).coerceIn(0.05f, 0.92f)
+                                                    pendingTextTap = xNorm to yNorm
+                                                }
+                                            }
+                                            EditorToolMode.PLACE_SIGNATURE -> {
+                                                val sig = selectedSignatureForPlace
+                                                if (sig == null) {
+                                                    showSignaturePad = true
+                                                } else if (pw > 0f && ph > 0f) {
+                                                    val xNorm = (tapOffset.x / pw).coerceIn(0.05f, 0.80f)
+                                                    val yNorm = (tapOffset.y / ph).coerceIn(0.10f, 0.88f)
+                                                    scope.launch {
+                                                        pdfEngine.applySignatureToPdf(
+                                                            file = file,
+                                                            password = currentPassword,
+                                                            placement = SignaturePlacement(
+                                                                pageIndex = currentPage,
+                                                                xNorm = xNorm,
+                                                                yNorm = yNorm,
+                                                                signatureFilePath = sig.filePath,
+                                                                signerName = "Goldfimger",
+                                                                includeTimestampSeal = true
+                                                            )
+                                                        ).onSuccess {
+                                                            activeTool = EditorToolMode.VIEW
+                                                            renderVersion++
+                                                            onDocumentsChanged()
+                                                            onShowMessage("Tanda tangan digital berhasil dibubuhkan.")
+                                                        }.onFailure {
+                                                            onShowMessage(it.message ?: "Gagal membubuhkan tanda tangan.")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            EditorToolMode.PLACE_IMAGE -> {
+                                                // Image is positioned interactively via drag/corner handles
+                                            }
+                                            EditorToolMode.VIEW -> {
+                                                if (isFullscreen) {
+                                                    showFullscreenHud = !showFullscreenHud
+                                                }
+                                            }
+                                        }
+                                    }
+                                )
+                            }
                     ) {
-                        Image(
-                            bitmap = pageBitmap!!.asImageBitmap(),
-                            contentDescription = "Halaman PDF ${currentPage + 1}",
-                            contentScale = ContentScale.Fit,
+                        Card(
+                            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                            shape = RoundedCornerShape(4.dp),
                             modifier = Modifier.fillMaxSize()
-                        )
+                        ) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "Halaman PDF ${currentPage + 1}",
+                                contentScale = ContentScale.FillBounds,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+
+                        val overlayBmp = pendingImageBitmap
+                        if (activeTool == EditorToolMode.PLACE_IMAGE && overlayBmp != null) {
+                            InteractiveImageOverlay(
+                                bitmap = overlayBmp,
+                                imageAspect = pendingImageAspect,
+                                centerXNorm = imgCenterXNorm,
+                                centerYNorm = imgCenterYNorm,
+                                widthNorm = imgWidthNorm,
+                                zoom = zoom,
+                                onTransformChange = { newCx, newCy, newW ->
+                                    imgCenterXNorm = newCx
+                                    imgCenterYNorm = newCy
+                                    imgWidthNorm = newW
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
             }
 
-            // Active tap-tool instruction banner
-            if (!isFullscreen && viewerMode == ViewerMode.EDIT && activeTool != EditorToolMode.VIEW) {
+            // Floating control bar for interactive image placement (Terapkan / Batal)
+            if (viewerMode == ViewerMode.EDIT && activeTool == EditorToolMode.PLACE_IMAGE && pendingImageBitmap != null) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.96f),
+                    shadowElevation = 4.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
+                    ) {
+                        Text(
+                            text = "Lebar ${(imgWidthNorm * 100f).roundToInt()}%",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(end = 6.dp)
+                        )
+                        TextButton(
+                            onClick = { clearPendingImage() },
+                            enabled = !isApplyingImage,
+                            modifier = Modifier.testTag("cancel_image_overlay")
+                        ) {
+                            Text("Batal")
+                        }
+                        Button(
+                            onClick = {
+                                val imgPath = pendingImageCachePath ?: return@Button
+                                if (isApplyingImage) return@Button
+                                isApplyingImage = true
+                                scope.launch {
+                                    pdfEngine.applyImageToPdf(
+                                        file = file,
+                                        password = currentPassword,
+                                        placement = ImagePlacement(
+                                            pageIndex = currentPage,
+                                            xNorm = imgCenterXNorm,
+                                            yNorm = imgCenterYNorm,
+                                            widthNorm = imgWidthNorm,
+                                            imageFilePath = imgPath
+                                        )
+                                    ).onSuccess {
+                                        clearPendingImage()
+                                        renderVersion++
+                                        onDocumentsChanged()
+                                        onShowMessage("Gambar berhasil ditambahkan ke PDF.")
+                                    }.onFailure {
+                                        isApplyingImage = false
+                                        onShowMessage(it.message ?: "Gagal menambahkan gambar.")
+                                    }
+                                }
+                            },
+                            enabled = !isApplyingImage,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("apply_image_overlay")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (isApplyingImage) "Menyimpan..." else "Terapkan")
+                        }
+                    }
+                }
+            } else if (!isFullscreen && viewerMode == ViewerMode.EDIT && activeTool != EditorToolMode.VIEW) {
                 val hint = when (activeTool) {
                     EditorToolMode.PLACE_TEXT -> "Ketuk area halaman PDF untuk menambah/menimpa teks"
                     EditorToolMode.PLACE_SIGNATURE -> "Ketuk area halaman PDF untuk menempelkan tanda tangan"
-                    EditorToolMode.PLACE_IMAGE -> "Ketuk area halaman PDF untuk menempelkan gambar"
+                    EditorToolMode.PLACE_IMAGE -> "Geser gambar atau tarik sudut untuk mengubah ukuran"
                     EditorToolMode.VIEW -> ""
                 }
                 Surface(
@@ -1273,76 +1410,6 @@ fun PdfEditorScreen(
         )
     }
 
-    if (showImageOptionsDialog && pendingImageCachePath != null) {
-        val imgFile = pendingImageCachePath!!
-        val previewBmp = remember(imgFile) { BitmapFactory.decodeFile(imgFile) }
-        AlertDialog(
-            onDismissRequest = { showImageOptionsDialog = false },
-            title = { Text("Sisipkan Gambar ke PDF") },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    if (previewBmp != null) {
-                        Image(
-                            bitmap = previewBmp.asImageBitmap(),
-                            contentDescription = "Pratinjau gambar sisipan",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(150.dp)
-                                .background(
-                                    MaterialTheme.colorScheme.surfaceContainerLow,
-                                    RoundedCornerShape(12.dp)
-                                )
-                                .padding(8.dp)
-                        )
-                    }
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            text = "Lebar gambar di halaman: ${(imageWidthNorm * 100).toInt()}%",
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                        Slider(
-                            value = imageWidthNorm,
-                            onValueChange = { imageWidthNorm = it },
-                            valueRange = 0.18f..0.80f
-                        )
-                    }
-                    Text(
-                        text = "Setelah memilih ukuran, ketuk posisi pada halaman PDF untuk menempelkan gambar.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showImageOptionsDialog = false
-                        activeTool = EditorToolMode.PLACE_IMAGE
-                        onShowMessage("Ketuk halaman PDF untuk menempelkan gambar.")
-                    },
-                    modifier = Modifier.testTag("confirm_insert_image_size")
-                ) {
-                    Text("Tempel di Halaman")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showImageOptionsDialog = false
-                        File(imgFile).delete()
-                        pendingImageCachePath = null
-                    }
-                ) {
-                    Text("Batal")
-                }
-            }
-        )
-    }
-
     if (showRemovePasswordDialog) {
         PasswordPromptDialog(
             title = "Hapus Password PDF",
@@ -1676,3 +1743,248 @@ private fun PdfScrollPageItem(
         }
     }
 }
+
+private enum class ImageDragHandle {
+    NONE,
+    MOVE,
+    TOP_LEFT,
+    TOP_RIGHT,
+    BOTTOM_LEFT,
+    BOTTOM_RIGHT
+}
+
+private fun decodeScaledPreviewBitmap(path: String, maxSide: Int): Bitmap? {
+    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, boundsOpts)
+    val srcW = boundsOpts.outWidth
+    val srcH = boundsOpts.outHeight
+    if (srcW <= 0 || srcH <= 0) return null
+
+    var sample = 1
+    while ((srcW / sample) > maxSide * 2 || (srcH / sample) > maxSide * 2) {
+        sample *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sample
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    val bmp = BitmapFactory.decodeFile(path, decodeOpts) ?: return null
+    val maxDim = max(bmp.width, bmp.height)
+    if (maxDim <= maxSide) return bmp
+    val scale = maxSide.toFloat() / maxDim.toFloat()
+    val scaled = Bitmap.createScaledBitmap(
+        bmp,
+        max(1, (bmp.width * scale).roundToInt()),
+        max(1, (bmp.height * scale).roundToInt()),
+        true
+    )
+    if (scaled !== bmp) bmp.recycle()
+    return scaled
+}
+
+@Composable
+private fun InteractiveImageOverlay(
+    bitmap: ImageBitmap,
+    imageAspect: Float,
+    centerXNorm: Float,
+    centerYNorm: Float,
+    widthNorm: Float,
+    zoom: Float,
+    onTransformChange: (centerXNorm: Float, centerYNorm: Float, widthNorm: Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    val safeAspect = imageAspect.coerceIn(0.1f, 10f)
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val handleSizeDp = (18f / zoom.coerceIn(0.6f, 2.5f)).dp
+    val borderWidthDp = (2f / zoom.coerceIn(0.6f, 2.5f)).dp
+
+    val currentCx by rememberUpdatedState(centerXNorm)
+    val currentCy by rememberUpdatedState(centerYNorm)
+    val currentW by rememberUpdatedState(widthNorm)
+    val currentZoom by rememberUpdatedState(zoom)
+    val currentOnChange by rememberUpdatedState(onTransformChange)
+
+    BoxWithConstraints(modifier = modifier) {
+        val pageW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val pageH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+
+        val desiredW = pageW * widthNorm.coerceIn(0.08f, 0.98f)
+        val desiredH = desiredW / safeAspect
+        val maxH = pageH * 0.98f
+        val boxH = desiredH.coerceAtMost(maxH)
+        val boxW = if (desiredH > maxH) boxH * safeAspect else desiredW
+
+        val centerX = (centerXNorm.coerceIn(0f, 1f) * pageW).coerceIn(boxW / 2f, max(boxW / 2f, pageW - boxW / 2f))
+        val centerY = (centerYNorm.coerceIn(0f, 1f) * pageH).coerceIn(boxH / 2f, max(boxH / 2f, pageH - boxH / 2f))
+        val left = centerX - boxW / 2f
+        val top = centerY - boxH / 2f
+        val handlePx = with(density) { handleSizeDp.toPx() }
+        val baseHitRadiusPx = with(density) { 26.dp.toPx() }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("image_overlay_container")
+                .pointerInput(safeAspect, pageW, pageH) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val startPos = down.position
+
+                        val w0Desired = pageW * currentW.coerceIn(0.08f, 0.98f)
+                        val h0Desired = w0Desired / safeAspect
+                        val h0Max = pageH * 0.98f
+                        val h0 = h0Desired.coerceAtMost(h0Max)
+                        val w0 = if (h0Desired > h0Max) h0 * safeAspect else w0Desired
+                        val cx0 = (currentCx.coerceIn(0f, 1f) * pageW).coerceIn(w0 / 2f, max(w0 / 2f, pageW - w0 / 2f))
+                        val cy0 = (currentCy.coerceIn(0f, 1f) * pageH).coerceIn(h0 / 2f, max(h0 / 2f, pageH - h0 / 2f))
+                        val l0 = cx0 - w0 / 2f
+                        val t0 = cy0 - h0 / 2f
+                        val r0 = cx0 + w0 / 2f
+                        val b0 = cy0 + h0 / 2f
+
+                        val hitRadius = baseHitRadiusPx / currentZoom.coerceAtLeast(0.5f)
+                        val distTL = hypot(startPos.x - l0, startPos.y - t0)
+                        val distTR = hypot(startPos.x - r0, startPos.y - t0)
+                        val distBL = hypot(startPos.x - l0, startPos.y - b0)
+                        val distBR = hypot(startPos.x - r0, startPos.y - b0)
+                        val minCornerDist = minOf(distTL, distTR, distBL, distBR)
+
+                        val mode = when {
+                            minCornerDist <= hitRadius -> when (minCornerDist) {
+                                distTL -> ImageDragHandle.TOP_LEFT
+                                distTR -> ImageDragHandle.TOP_RIGHT
+                                distBL -> ImageDragHandle.BOTTOM_LEFT
+                                else -> ImageDragHandle.BOTTOM_RIGHT
+                            }
+                            startPos.x in l0..r0 && startPos.y in t0..b0 -> ImageDragHandle.MOVE
+                            else -> ImageDragHandle.NONE
+                        }
+
+                        if (mode == ImageDragHandle.NONE) {
+                            return@awaitEachGesture
+                        }
+
+                        down.consume()
+
+                        val anchorX = when (mode) {
+                            ImageDragHandle.TOP_LEFT, ImageDragHandle.BOTTOM_LEFT -> r0
+                            ImageDragHandle.TOP_RIGHT, ImageDragHandle.BOTTOM_RIGHT -> l0
+                            else -> cx0
+                        }
+                        val anchorY = when (mode) {
+                            ImageDragHandle.TOP_LEFT, ImageDragHandle.TOP_RIGHT -> b0
+                            ImageDragHandle.BOTTOM_LEFT, ImageDragHandle.BOTTOM_RIGHT -> t0
+                            else -> cy0
+                        }
+                        val startCornerX = when (mode) {
+                            ImageDragHandle.TOP_LEFT, ImageDragHandle.BOTTOM_LEFT -> l0
+                            else -> r0
+                        }
+                        val startCornerY = when (mode) {
+                            ImageDragHandle.TOP_LEFT, ImageDragHandle.TOP_RIGHT -> t0
+                            else -> b0
+                        }
+                        val dirX = if (mode == ImageDragHandle.TOP_LEFT || mode == ImageDragHandle.BOTTOM_LEFT) -1f else 1f
+                        val dirY = if (mode == ImageDragHandle.TOP_LEFT || mode == ImageDragHandle.TOP_RIGHT) -1f else 1f
+                        val diagLen = hypot(safeAspect, 1f)
+                        val ux = dirX * safeAspect / diagLen
+                        val uy = dirY / diagLen
+
+                        var cumulativeDrag = Offset.Zero
+                        val pointerId = down.id
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.changes.count { it.pressed } > 1) {
+                                // Yield smoothly to two-finger pinch zoom
+                                break
+                            }
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (!change.pressed) break
+                            val delta = change.positionChange()
+                            if (delta != Offset.Zero) {
+                                change.consume()
+                                cumulativeDrag += delta
+                                if (mode == ImageDragHandle.MOVE) {
+                                    val halfW = w0 / 2f
+                                    val halfH = h0 / 2f
+                                    val nextCx = (cx0 + cumulativeDrag.x).coerceIn(halfW, max(halfW, pageW - halfW))
+                                    val nextCy = (cy0 + cumulativeDrag.y).coerceIn(halfH, max(halfH, pageH - halfH))
+                                    currentOnChange(nextCx / pageW, nextCy / pageH, w0 / pageW)
+                                } else {
+                                    val vx = (startCornerX + cumulativeDrag.x) - anchorX
+                                    val vy = (startCornerY + cumulativeDrag.y) - anchorY
+                                    val proj = vx * ux + vy * uy
+                                    val tRaw = proj / diagLen
+
+                                    val minW = pageW * 0.08f
+                                    val minT = minW / safeAspect
+                                    val maxWByEdge = if (dirX > 0f) pageW - anchorX else anchorX
+                                    val maxHByEdge = if (dirY > 0f) pageH - anchorY else anchorY
+                                    val maxWLimit = pageW * 0.98f
+                                    val maxHLimit = pageH * 0.98f
+                                    val maxT = minOf(
+                                        maxWByEdge / safeAspect,
+                                        maxHByEdge,
+                                        maxWLimit / safeAspect,
+                                        maxHLimit
+                                    ).coerceAtLeast(minT)
+
+                                    val t = tRaw.coerceIn(minT, maxT)
+                                    val nextW = t * safeAspect
+                                    val nextH = t
+                                    val nextCx = anchorX + dirX * (nextW / 2f)
+                                    val nextCy = anchorY + dirY * (nextH / 2f)
+                                    currentOnChange(nextCx / pageW, nextCy / pageH, nextW / pageW)
+                                }
+                            }
+                        }
+                    }
+                }
+        ) {
+            // Live image preview with exact aspect ratio & primary selection frame
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(left.roundToInt(), top.roundToInt()) }
+                    .size(
+                        width = with(density) { boxW.toDp() },
+                        height = with(density) { boxH.toDp() }
+                    )
+                    .border(borderWidthDp, primaryColor)
+                    .testTag("image_overlay_body")
+            ) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = "Gambar yang akan ditempel",
+                    contentScale = ContentScale.FillBounds,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            // 4 circular corner resize handles (aspect ratio strictly preserved)
+            val cornerSpecs = listOf(
+                Triple(left, top, "image_handle_tl"),
+                Triple(left + boxW, top, "image_handle_tr"),
+                Triple(left, top + boxH, "image_handle_bl"),
+                Triple(left + boxW, top + boxH, "image_handle_br")
+            )
+            cornerSpecs.forEach { (cx, cy, tag) ->
+                Box(
+                    modifier = Modifier
+                        .offset {
+                            IntOffset(
+                                (cx - handlePx / 2f).roundToInt(),
+                                (cy - handlePx / 2f).roundToInt()
+                            )
+                        }
+                        .size(handleSizeDp)
+                        .background(primaryColor, CircleShape)
+                        .border(borderWidthDp, Color.White, CircleShape)
+                        .testTag(tag)
+                )
+            }
+        }
+    }
+}
+

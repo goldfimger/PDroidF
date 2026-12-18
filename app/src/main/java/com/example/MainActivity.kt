@@ -140,7 +140,7 @@ private fun PDroidFApp(viewModel: MainViewModel) {
     var docPendingUnlockForOp by remember { mutableStateOf<Pair<PdfDocumentItem, String>?>(null) }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        viewModel.refreshExplorer()
+        viewModel.refreshExplorerIfStale()
     }
 
     val openDocLauncher = androidx.activity.compose.rememberLauncherForActivityResult(

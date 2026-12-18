@@ -1267,15 +1267,17 @@ class PdfEngine(private val context: Context) {
                     val pageIdx = placement.pageIndex.coerceIn(0, doc.numberOfPages - 1)
                     val page = doc.getPage(pageIdx)
                     val box = page.mediaBox
-                    val drawW = box.width * placement.widthNorm.coerceIn(0.12f, 0.85f)
                     val aspect = bmp.height.toFloat() / max(1, bmp.width)
-                    val drawH = (drawW * aspect).coerceAtMost(box.height * 0.85f)
-                    val finalW = if (drawW * aspect > box.height * 0.85f) drawH / max(0.01f, aspect) else drawW
+                    val desiredW = box.width * placement.widthNorm.coerceIn(0.08f, 0.98f)
+                    val desiredH = desiredW * aspect
+                    val maxH = box.height * 0.98f
+                    val finalH = desiredH.coerceAtMost(maxH)
+                    val finalW = if (desiredH > maxH) finalH / max(0.01f, aspect) else desiredW
 
-                    val centerPdfX = placement.xNorm.coerceIn(0.05f, 0.95f) * box.width
-                    val centerPdfY = (1f - placement.yNorm.coerceIn(0.05f, 0.95f)) * box.height
-                    val pdfX = (centerPdfX - finalW / 2f).coerceIn(12f, max(12f, box.width - finalW - 12f))
-                    val pdfY = (centerPdfY - drawH / 2f).coerceIn(12f, max(12f, box.height - drawH - 12f))
+                    val centerPdfX = placement.xNorm.coerceIn(0f, 1f) * box.width
+                    val centerPdfY = (1f - placement.yNorm.coerceIn(0f, 1f)) * box.height
+                    val pdfX = (centerPdfX - finalW / 2f).coerceIn(0f, max(0f, box.width - finalW))
+                    val pdfY = (centerPdfY - finalH / 2f).coerceIn(0f, max(0f, box.height - finalH))
 
                     val pdImage = LosslessFactory.createFromImage(doc, bmp)
                     PDPageContentStream(
@@ -1285,7 +1287,7 @@ class PdfEngine(private val context: Context) {
                         true,
                         true
                     ).use { cs ->
-                        cs.drawImage(pdImage, pdfX, pdfY, finalW, drawH)
+                        cs.drawImage(pdImage, pdfX, pdfY, finalW, finalH)
                     }
 
                     if (wasEncrypted && !password.isNullOrEmpty()) {
