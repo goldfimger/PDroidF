@@ -419,7 +419,10 @@ private fun PDroidFApp(viewModel: MainViewModel) {
                                                 )
                                             )
                                         },
-                                        onLockDocument = { doc, pw -> viewModel.protectPdf(doc, null, pw) }
+                                        onLockDocument = { doc, pw -> viewModel.protectPdf(doc, null, pw) },
+                                        onMergePdfs = { items, outputName, destination, onDone ->
+                                            viewModel.mergePdfDocuments(items, outputName, destination, onDone)
+                                        }
                                     )
 
                                     else -> AboutTabScreen(
@@ -445,6 +448,18 @@ private fun PDroidFApp(viewModel: MainViewModel) {
                     initialReadingMode = settings.openInReadingMode,
                     pdfEngine = viewModel.pdfEngine,
                     savedSignatures = savedSignatures,
+                    storageVolumes = storageVolumes,
+                    externalTreeUri = settings.externalTreeUri,
+                    externalTreeName = settings.externalTreeName,
+                    onRequestStoragePermission = {
+                        runCatching {
+                            storagePermissionLauncher.launch(
+                                viewModel.pdfEngine.createAllFilesAccessIntent()
+                            )
+                        }.onFailure {
+                            viewModel.postMessage("Tidak dapat membuka pengaturan izin penyimpanan.")
+                        }
+                    },
                     onBack = { navController.popBackStack() },
                     onSaveNewSignature = viewModel::saveSignature,
                     onRunOcrOnPage = viewModel::runOcrOnPdfPage,

@@ -4,6 +4,8 @@ import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -53,9 +55,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -267,29 +272,49 @@ fun WordDocsPreviewScreen(
             }
         }
     ) { innerPadding ->
+        val currentZoom by rememberUpdatedState(zoom)
+        val currentIsFullscreen by rememberUpdatedState(isFullscreen)
+        var livePinchFactor by remember { mutableFloatStateOf(1f) }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .background(MaterialTheme.colorScheme.surfaceContainerLowest)
                 .pointerInput(Unit) {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent()
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        var isPinching = false
+                        var accumulatedFactor = 1f
+                        do {
+                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
                             if (event.changes.count { it.pressed } >= 2) {
+                                isPinching = true
                                 val zoomChange = event.calculateZoom()
                                 if (zoomChange != 1f) {
-                                    zoom = (zoom * zoomChange).coerceIn(0.5f, 3.0f)
-                                    event.changes.forEach { it.consume() }
+                                    val nextTotal = (currentZoom * accumulatedFactor * zoomChange).coerceIn(0.5f, 3.0f)
+                                    accumulatedFactor = nextTotal / currentZoom.coerceAtLeast(0.5f)
+                                    livePinchFactor = accumulatedFactor
                                 }
+                                event.changes.forEach { it.consume() }
+                            }
+                        } while (event.changes.any { it.pressed })
+                        if (isPinching) {
+                            val committed = (currentZoom * accumulatedFactor).coerceIn(0.5f, 3.0f)
+                            livePinchFactor = 1f
+                            if (committed != currentZoom) {
+                                zoom = committed
                             }
                         }
                     }
                 }
-                .pointerInput(isFullscreen) {
+                .pointerInput(Unit) {
                     detectTapGestures(
+                        onDoubleTap = {
+                            zoom = if (currentZoom > 1.25f) 1.0f else 1.6f
+                        },
                         onTap = {
-                            if (isFullscreen) {
+                            if (currentIsFullscreen) {
                                 showFullscreenHud = !showFullscreenHud
                             }
                         }
@@ -317,6 +342,10 @@ fun WordDocsPreviewScreen(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = livePinchFactor
+                            scaleY = livePinchFactor
+                        }
                         .background(MaterialTheme.colorScheme.surface),
                     contentPadding = PaddingValues(
                         horizontal = if (isReadingMode) 16.dp else 20.dp,

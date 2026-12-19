@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.content.Intent
 import android.os.Build
@@ -32,6 +33,7 @@ import com.example.model.StorageVolumeInfo
 import com.example.model.TextAnnotationDraft
 import com.example.model.WordVersionOption
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.multipdf.PDFMergerUtility
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
@@ -379,52 +381,24 @@ class PdfEngine(private val context: Context) {
 
     suspend fun listInternalRootWithQuickDocs(primaryDir: File?): List<ExplorerEntry> =
         withContext(Dispatchers.IO) {
-            val resultMap = LinkedHashMap<String, ExplorerEntry>()
-
-            // 1. Folders & direct files in primary internal root (/storage/emulated/0)
+            // Standard File Manager behavior: when primary storage root is readable,
+            // show ONLY actual folders and files directly in /storage/emulated/0
+            // so files from subfolders never overlap or duplicate at root.
             if (primaryDir != null && primaryDir.exists() && primaryDir.canRead()) {
-                listExplorerEntries(primaryDir).forEach { entry ->
-                    resultMap[entry.id] = entry
-                }
-                // 2. Also surface PDF/Word/Docs files inside Download & Documents right at top-level so files appear immediately
-                listOf("Download", "Downloads", "Documents").forEach { subName ->
-                    val sub = File(primaryDir, subName)
-                    if (sub.exists() && sub.isDirectory && sub.canRead()) {
-                        sub.listFiles().orEmpty()
-                            .filter { it.isFile && isSupportedDocExt(it.extension) }
-                            .take(40)
-                            .forEach { f ->
-                                val item = fileToDocItem(f, fastFolderScan = true)
-                                resultMap.putIfAbsent(
-                                    item.id,
-                                    ExplorerEntry(
-                                        id = item.id,
-                                        name = item.name,
-                                        isDirectory = false,
-                                        path = item.path,
-                                        sizeBytes = item.sizeBytes,
-                                        lastModified = item.lastModified,
-                                        subtitle = buildDocSubtitle(item),
-                                        documentItem = item
-                                    )
-                                )
-                            }
-                    }
-                }
+                return@withContext listExplorerEntries(primaryDir)
             }
 
-            // 3. Fallback MediaStore indexed docs (works even before permission on some devices)
+            // Fallback ONLY when All Files Access isn't granted yet and root isn't readable:
+            // surface indexed documents so the screen isn't blank until permission is granted.
+            val resultMap = LinkedHashMap<String, ExplorerEntry>()
             queryMediaStoreDocuments().forEach { entry ->
                 resultMap.putIfAbsent(entry.id, entry)
             }
-
-            // 4. Always include workspace docs so explorer always shows ready-to-open files
-            listExplorerEntries(documentsDir)
-                .filter { !it.isDirectory }
-                .forEach { entry ->
-                    resultMap.putIfAbsent(entry.id, entry)
-                }
-
+            if (resultMap.isEmpty()) {
+                listExplorerEntries(documentsDir)
+                    .filter { !it.isDirectory }
+                    .forEach { entry -> resultMap.putIfAbsent(entry.id, entry) }
+            }
             resultMap.values.toList()
         }
 
@@ -543,7 +517,11 @@ class PdfEngine(private val context: Context) {
         withContext(Dispatchers.IO) {
             runCatching {
                 ensureInit()
-                val uriStr = item.uriString ?: return@runCatching File(item.path)
+                val direct = File(item.path)
+                if (direct.exists() && direct.canRead() && direct.canWrite()) {
+                    return@runCatching direct
+                }
+                val uriStr = item.uriString ?: return@runCatching direct
                 val uri = Uri.parse(uriStr)
                 val target = File(documentsDir, item.name)
                 context.contentResolver.openInputStream(uri)?.use { input ->
@@ -581,8 +559,21 @@ class PdfEngine(private val context: Context) {
             ensureInit()
             val text = readWordOrDocsText(item).getOrThrow()
             val pdfName = item.name.substringBeforeLast('.') + ".pdf"
-            val target = uniqueFile(documentsDir, pdfName)
+            val sourceParent = File(item.path).parentFile
+            val targetDir = if (
+                sourceParent != null &&
+                sourceParent.exists() &&
+                sourceParent.canWrite() &&
+                !sourceParent.absolutePath.startsWith(context.cacheDir.absolutePath)
+            ) {
+                sourceParent
+            } else {
+                documentsDir
+            }
+            val target = uniqueFile(targetDir, pdfName)
             createTextPdfInternal(target, item.name.substringBeforeLast('.'), text)
+            notifyMediaScanner(target, "application/pdf")
+            target
         }
     }
 
@@ -1350,6 +1341,69 @@ class PdfEngine(private val context: Context) {
             }
         }
 
+    fun resolveSaveDirectory(originalFile: File, destination: SaveDestination): File {
+        return when (destination) {
+            SaveDestination.ORIGINAL_FOLDER -> {
+                val parent = originalFile.parentFile
+                if (parent != null &&
+                    parent.exists() &&
+                    !parent.absolutePath.startsWith(context.cacheDir.absolutePath) &&
+                    canWriteDirectory(parent)
+                ) {
+                    parent
+                } else {
+                    documentsDir
+                }
+            }
+            SaveDestination.WORKSPACE -> documentsDir
+            SaveDestination.EXPORTS -> exportsDir
+        }
+    }
+
+    private fun canWriteDirectory(dir: File): Boolean {
+        if (dir.canWrite()) return true
+        return runCatching {
+            val probe = File(dir, ".pdroidf_probe_${System.currentTimeMillis()}")
+            if (probe.createNewFile()) {
+                probe.delete()
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+    }
+
+    fun formatDisplayFolder(dirOrFile: File): String {
+        val dir = if (dirOrFile.isFile) dirOrFile.parentFile ?: dirOrFile else dirOrFile
+        val path = dir.absolutePath
+        val docsPath = documentsDir.absolutePath
+        val exportsPath = exportsDir.absolutePath
+        return when {
+            path == docsPath -> "PDroidF / Ruang Kerja"
+            path.startsWith("$docsPath/") -> "PDroidF / Ruang Kerja / ${path.removePrefix("$docsPath/")}"
+            path == exportsPath -> "PDroidF / Ekspor"
+            path.startsWith("$exportsPath/") -> "PDroidF / Ekspor / ${path.removePrefix("$exportsPath/")}"
+            path == "/storage/emulated/0" -> "Internal"
+            path.startsWith("/storage/emulated/0/") -> "Internal / ${path.removePrefix("/storage/emulated/0/").replace("/", " / ")}"
+            else -> path
+        }
+    }
+
+    private fun notifyMediaScanner(file: File, mimeType: String?) {
+        runCatching {
+            if (!file.absolutePath.startsWith(context.filesDir.absolutePath) &&
+                !file.absolutePath.startsWith(context.cacheDir.absolutePath)
+            ) {
+                MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(file.absolutePath),
+                    if (mimeType != null) arrayOf(mimeType) else null,
+                    null
+                )
+            }
+        }
+    }
+
     suspend fun overwriteFileFromDraft(draftFile: File, targetFile: File): Result<File> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -1366,6 +1420,7 @@ class PdfEngine(private val context: Context) {
                     temp.delete()
                 }
                 closeRenderSession()
+                notifyMediaScanner(targetFile, "application/pdf")
                 targetFile
             }
         }
@@ -1375,17 +1430,19 @@ class PdfEngine(private val context: Context) {
         password: String?,
         outputName: String,
         version: PdfVersionOption,
-        destination: SaveDestination
+        destination: SaveDestination,
+        originalSourceFile: File = sourceFile
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             ensureInit()
-            val targetDir = if (destination == SaveDestination.WORKSPACE) documentsDir else exportsDir
+            val targetDir = resolveSaveDirectory(originalSourceFile, destination)
             val safeName = sanitizeFileName(outputName, version.extension)
             val dest = uniqueFile(targetDir, safeName)
             loadPdfDocument(sourceFile, password).use { doc ->
                 doc.version = version.pdfBoxVersion
                 doc.save(dest)
             }
+            notifyMediaScanner(dest, version.mimeType)
             dest
         }
     }
@@ -1395,20 +1452,22 @@ class PdfEngine(private val context: Context) {
         password: String?,
         outputName: String,
         version: WordVersionOption,
-        destination: SaveDestination
+        destination: SaveDestination,
+        originalSourceFile: File = sourceFile
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             ensureInit()
             val pages = extractAllPagesText(sourceFile, password).getOrThrow()
-            val targetDir = if (destination == SaveDestination.WORKSPACE) documentsDir else exportsDir
+            val targetDir = resolveSaveDirectory(originalSourceFile, destination)
             val safeName = sanitizeFileName(outputName, version.extension)
             val dest = uniqueFile(targetDir, safeName)
-            val title = outputName.ifBlank { sourceFile.nameWithoutExtension }
+            val title = outputName.ifBlank { originalSourceFile.nameWithoutExtension }
             if (version == WordVersionOption.WORD_97_2003) {
                 writeRtfDocument(dest, title, pages)
             } else {
                 writeSimpleDocx(dest, title, pages, compatMode = version.compatMode)
             }
+            notifyMediaScanner(dest, version.mimeType)
             dest
         }
     }
@@ -1418,15 +1477,16 @@ class PdfEngine(private val context: Context) {
         password: String?,
         outputName: String,
         version: DocsVersionOption,
-        destination: SaveDestination
+        destination: SaveDestination,
+        originalSourceFile: File = sourceFile
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             ensureInit()
             val pages = extractAllPagesText(sourceFile, password).getOrThrow()
-            val targetDir = if (destination == SaveDestination.WORKSPACE) documentsDir else exportsDir
+            val targetDir = resolveSaveDirectory(originalSourceFile, destination)
             val safeName = sanitizeFileName(outputName, version.extension)
             val dest = uniqueFile(targetDir, safeName)
-            val title = outputName.ifBlank { sourceFile.nameWithoutExtension }
+            val title = outputName.ifBlank { originalSourceFile.nameWithoutExtension }
             when (version) {
                 DocsVersionOption.DOCS_TXT -> {
                     val combined = pages.mapIndexed { idx, txt ->
@@ -1438,7 +1498,115 @@ class PdfEngine(private val context: Context) {
                 DocsVersionOption.DOCS_RTF -> writeRtfDocument(dest, title, pages)
                 DocsVersionOption.DOCS_MD -> writeMarkdownDocument(dest, title, pages)
             }
+            notifyMediaScanner(dest, version.mimeType)
             dest
+        }
+    }
+
+    suspend fun mergePdfFiles(
+        sources: List<Pair<File, String?>>,
+        outputName: String,
+        destination: SaveDestination,
+        originalSourceFile: File? = sources.firstOrNull()?.first
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureInit()
+            require(sources.size >= 2) { "Pilih minimal 2 berkas PDF untuk digabungkan." }
+            val firstFile = originalSourceFile ?: sources.first().first
+            val targetDir = resolveSaveDirectory(firstFile, destination)
+            val safeName = sanitizeFileName(outputName, "pdf")
+            val dest = uniqueFile(targetDir, safeName)
+
+            val merger = PDFMergerUtility()
+            val openDocs = mutableListOf<PDDocument>()
+            try {
+                val resultDoc = PDDocument()
+                openDocs.add(resultDoc)
+                for ((srcFile, pw) in sources) {
+                    val srcDoc = loadPdfDocument(srcFile, pw)
+                    if (srcDoc.isEncrypted) {
+                        srcDoc.isAllSecurityToBeRemoved = true
+                    }
+                    openDocs.add(srcDoc)
+                    merger.appendDocument(resultDoc, srcDoc)
+                }
+                saveAtomically(resultDoc, dest)
+            } finally {
+                openDocs.asReversed().forEach { doc ->
+                    runCatching { doc.close() }
+                }
+            }
+            closeRenderSession()
+            notifyMediaScanner(dest, "application/pdf")
+            dest
+        }
+    }
+
+    suspend fun insertPdfIntoDocument(
+        targetFile: File,
+        targetPassword: String?,
+        insertFile: File,
+        insertPassword: String?,
+        insertAfterPageIndex: Int?
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureInit()
+            val baseDoc = loadPdfDocument(targetFile, targetPassword)
+            val insertDoc = loadPdfDocument(insertFile, insertPassword)
+            var resultDoc: PDDocument? = null
+            try {
+                val wasEncrypted = baseDoc.isEncrypted
+                if (wasEncrypted) {
+                    baseDoc.isAllSecurityToBeRemoved = true
+                }
+                if (insertDoc.isEncrypted) {
+                    insertDoc.isAllSecurityToBeRemoved = true
+                }
+
+                if (insertAfterPageIndex == null) {
+                    val merger = PDFMergerUtility()
+                    merger.appendDocument(baseDoc, insertDoc)
+                    if (wasEncrypted && !targetPassword.isNullOrEmpty()) {
+                        val policy = StandardProtectionPolicy(targetPassword, targetPassword, AccessPermission()).apply {
+                            encryptionKeyLength = 128
+                        }
+                        baseDoc.protect(policy)
+                    }
+                    saveAtomically(baseDoc, targetFile)
+                } else {
+                    val built = PDDocument()
+                    resultDoc = built
+                    val totalBase = baseDoc.numberOfPages
+                    val clampedAfter = insertAfterPageIndex.coerceIn(0, (totalBase - 1).coerceAtLeast(0))
+                    if (totalBase == 0) {
+                        for (j in 0 until insertDoc.numberOfPages) {
+                            built.importPage(insertDoc.getPage(j))
+                        }
+                    } else {
+                        for (i in 0 until totalBase) {
+                            built.importPage(baseDoc.getPage(i))
+                            if (i == clampedAfter) {
+                                for (j in 0 until insertDoc.numberOfPages) {
+                                    built.importPage(insertDoc.getPage(j))
+                                }
+                            }
+                        }
+                    }
+                    if (wasEncrypted && !targetPassword.isNullOrEmpty()) {
+                        val policy = StandardProtectionPolicy(targetPassword, targetPassword, AccessPermission()).apply {
+                            encryptionKeyLength = 128
+                        }
+                        built.protect(policy)
+                    }
+                    saveAtomically(built, targetFile)
+                }
+            } finally {
+                runCatching { resultDoc?.close() }
+                runCatching { insertDoc.close() }
+                runCatching { baseDoc.close() }
+            }
+            closeRenderSession()
+            targetFile
         }
     }
 

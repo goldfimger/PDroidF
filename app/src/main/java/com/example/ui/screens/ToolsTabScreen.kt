@@ -19,6 +19,7 @@ import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MergeType
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -39,8 +40,10 @@ import androidx.compose.ui.unit.dp
 import com.example.engine.PdfEngine
 import com.example.model.ImageExportFormat
 import com.example.model.PdfDocumentItem
+import com.example.model.SaveDestination
 import com.example.model.StorageVolumeInfo
 import com.example.ui.components.FileExplorerPickerDialog
+import com.example.ui.components.MergePdfDialog
 import com.example.ui.components.PasswordPromptDialog
 
 private enum class ToolPickerAction {
@@ -72,10 +75,13 @@ fun ToolsTabScreen(
     onExportPdfCopy: (PdfDocumentItem) -> Unit,
     onImportDocsToPdf: () -> Unit,
     onLockDocument: (PdfDocumentItem, String) -> Unit,
+    onMergePdfs: (items: List<PdfDocumentItem>, outputName: String, destination: SaveDestination, onDone: (Boolean) -> Unit) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var pendingAction by remember { mutableStateOf<ToolPickerAction?>(null) }
     var docForPasswordLock by remember { mutableStateOf<PdfDocumentItem?>(null) }
+    var showMergeDialog by remember { mutableStateOf(false) }
+    var isMerging by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier
@@ -98,13 +104,22 @@ fun ToolsTabScreen(
 
         item {
             SectionTitle("Editor PDF")
-            ToolCard(
-                title = "Editor PDF Terpadu",
-                subtitle = "Satu ruang edit lengkap: edit teks, tambah gambar, tanda tangan digital, OCR, password & ekspor",
-                icon = Icons.Rounded.EditNote,
-                testTag = "tool_unified_editor",
-                onClick = { pendingAction = ToolPickerAction.OPEN_EDITOR }
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                ToolCard(
+                    title = "Editor PDF Terpadu",
+                    subtitle = "Satu ruang edit lengkap: edit teks, tambah gambar, tanda tangan digital, gabung PDF, Save As",
+                    icon = Icons.Rounded.EditNote,
+                    testTag = "tool_unified_editor",
+                    onClick = { pendingAction = ToolPickerAction.OPEN_EDITOR }
+                )
+                ToolCard(
+                    title = "Gabung PDF (Merge)",
+                    subtitle = "Pilih beberapa file PDF dari berbagai folder, atur urutan, lalu gabungkan jadi satu",
+                    icon = Icons.Rounded.MergeType,
+                    testTag = "tool_merge_pdf",
+                    onClick = { showMergeDialog = true }
+                )
+            }
         }
 
         item {
@@ -240,6 +255,31 @@ fun ToolsTabScreen(
                 }
             },
             onDismiss = { pendingAction = null }
+        )
+    }
+
+    if (showMergeDialog) {
+        MergePdfDialog(
+            pdfEngine = pdfEngine,
+            storageVolumes = storageVolumes,
+            externalTreeUri = externalTreeUri,
+            externalTreeName = externalTreeName,
+            isMerging = isMerging,
+            onRequestStoragePermission = onRequestStoragePermission,
+            onOpenSystemPickerFallback = {
+                showMergeDialog = false
+                onOpenSystemPickerForEdit()
+            },
+            onDismiss = { if (!isMerging) showMergeDialog = false },
+            onConfirmMerge = { items, outputName, destination ->
+                isMerging = true
+                onMergePdfs(items, outputName, destination) { success ->
+                    isMerging = false
+                    if (success) {
+                        showMergeDialog = false
+                    }
+                }
+            }
         )
     }
 

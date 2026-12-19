@@ -77,6 +77,7 @@ data class SaveAsRequest(
 @Composable
 fun SaveAsDialog(
     defaultBaseName: String,
+    folderPreview: (SaveDestination) -> String = { it.label },
     isSaving: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: (SaveAsRequest) -> Unit
@@ -86,7 +87,7 @@ fun SaveAsDialog(
     var pdfVersion by remember { mutableStateOf(PdfVersionOption.V1_7) }
     var wordVersion by remember { mutableStateOf(WordVersionOption.WORD_365) }
     var docsVersion by remember { mutableStateOf(DocsVersionOption.DOCS_HTML) }
-    var destination by remember { mutableStateOf(SaveDestination.EXPORTS) }
+    var destination by remember { mutableStateOf(SaveDestination.ORIGINAL_FOLDER) }
 
     val activeExt = when (category) {
         SaveFormatCategory.PDF -> pdfVersion.extension
@@ -196,16 +197,30 @@ fun SaveAsDialog(
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         SaveDestination.entries.forEach { dest ->
                             FilterChip(
                                 selected = destination == dest,
                                 onClick = { destination = dest },
                                 label = { Text(dest.label, maxLines = 1) },
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("save_as_dest_${dest.name.lowercase()}")
                             )
                         }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Disimpan di: ${folderPreview(destination)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
                     }
                 }
             }

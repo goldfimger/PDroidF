@@ -281,6 +281,22 @@ fun ExportResultDialog(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                val friendlyFolder = remember(file.absolutePath) {
+                                    val parentPath = file.parentFile?.absolutePath ?: file.absolutePath
+                                    when {
+                                        parentPath.startsWith("/storage/emulated/0/") ->
+                                            "Internal / " + parentPath.removePrefix("/storage/emulated/0/").replace("/", " / ")
+                                        parentPath == "/storage/emulated/0" -> "Internal"
+                                        parentPath.contains("/files/exports") -> "PDroidF / Ekspor"
+                                        parentPath.contains("/files/documents") -> "PDroidF / Ruang Kerja"
+                                        else -> parentPath
+                                    }
+                                }
+                                Text(
+                                    text = "Lokasi: $friendlyFolder",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
                             }
                             FilledTonalButton(
                                 onClick = { openFileWithExternalApp(context, file, state.mimeType) }

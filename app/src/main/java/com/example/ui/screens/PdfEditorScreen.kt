@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -17,9 +18,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -65,6 +66,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MenuBook
+import androidx.compose.material.icons.rounded.MergeType
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Save
@@ -114,6 +116,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
@@ -139,10 +142,12 @@ import com.example.model.SaveFormatCategory
 import com.example.model.SavedSignature
 import com.example.model.SearchMatch
 import com.example.model.SignaturePlacement
+import com.example.model.StorageVolumeInfo
 import com.example.model.TextAnnotationDraft
 import com.example.model.ViewerMode
 import com.example.ui.ExportResultState
 import com.example.ui.components.ExportResultDialog
+import com.example.ui.components.FileExplorerPickerDialog
 import com.example.ui.components.PasswordPromptDialog
 import com.example.ui.components.SaveAsDialog
 import com.example.ui.components.SignaturePadDialog
@@ -174,6 +179,10 @@ fun PdfEditorScreen(
     initialReadingMode: Boolean,
     pdfEngine: PdfEngine,
     savedSignatures: List<SavedSignature>,
+    storageVolumes: List<StorageVolumeInfo>,
+    externalTreeUri: String?,
+    externalTreeName: String?,
+    onRequestStoragePermission: () -> Unit,
     onBack: () -> Unit,
     onSaveNewSignature: (String, Bitmap) -> Unit,
     onRunOcrOnPage: (PdfDocumentItem, Int, String?) -> Unit,
@@ -341,6 +350,34 @@ fun PdfEditorScreen(
     var isSavingFile by remember { mutableStateOf(false) }
     var localExportResult by remember { mutableStateOf<ExportResultState?>(null) }
 
+    // Merge PDF inside Edit Mode state
+    var showMergePickerDialog by remember { mutableStateOf(false) }
+    var pendingMergeDoc by remember { mutableStateOf<PdfDocumentItem?>(null) }
+    var mergeAfterCurrentPage by remember { mutableStateOf(false) }
+    var isMergingInEditor by remember { mutableStateOf(false) }
+
+    val mergeSystemPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val fileName = runCatching {
+                context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            }.getOrNull() ?: "dokumen.pdf"
+            pendingMergeDoc = PdfDocumentItem(
+                id = uri.toString(),
+                name = fileName,
+                path = uri.toString(),
+                sizeBytes = 0L,
+                lastModified = System.currentTimeMillis(),
+                pageCount = 0,
+                isEncrypted = false,
+                fileType = com.example.model.DocFileType.PDF
+            )
+            mergeAfterCurrentPage = false
+        }
+    }
+
     fun saveDraftToOriginal(exitAfterSave: Boolean = false) {
         val draftPath = workingFilePath
         if (draftPath == null || !hasUnsavedChanges) {
@@ -357,7 +394,8 @@ fun PdfEditorScreen(
                     hasUnsavedChanges = false
                     renderVersion++
                     onDocumentsChanged()
-                    showToast("Perubahan disimpan ke ${originalFile.name}")
+                    val folderLabel = pdfEngine.formatDisplayFolder(originalFile)
+                    Toast.makeText(context, "Tersimpan di $folderLabel (${originalFile.name})", Toast.LENGTH_LONG).show()
                     isSavingFile = false
                     if (exitAfterSave) onBack()
                 }
@@ -851,6 +889,15 @@ fun PdfEditorScreen(
                             item {
                                 FilterChip(
                                     selected = false,
+                                    onClick = { showMergePickerDialog = true },
+                                    label = { Text("Gabung PDF") },
+                                    leadingIcon = { Icon(Icons.Rounded.MergeType, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                    modifier = Modifier.testTag("chip_merge_pdf")
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = false,
                                     onClick = { showSaveAsDialog = true },
                                     label = { Text("Save As") },
                                     leadingIcon = { Icon(Icons.Rounded.SaveAs, contentDescription = null, modifier = Modifier.size(18.dp)) },
@@ -947,26 +994,60 @@ fun PdfEditorScreen(
             )
         } else {
         var pageBoxSize by remember { mutableStateOf(IntSize.Zero) }
+        val currentZoomState by rememberUpdatedState(zoom)
+        val currentPanState by rememberUpdatedState(panOffset)
+        val currentViewportState by rememberUpdatedState(viewportSize)
+        val currentActiveToolState by rememberUpdatedState(activeTool)
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .background(MaterialTheme.colorScheme.surfaceContainerLowest)
                 .onSizeChanged { viewportSize = it }
-                .pointerInput(activeTool) {
-                    detectTransformGestures { _, pan, gestureZoom, _ ->
-                        val nextZoom = (zoom * gestureZoom).coerceIn(0.5f, 4.0f)
-                        zoom = nextZoom
-                        if (nextZoom > 1.0f) {
-                            val maxPanX = (viewportSize.width * (nextZoom - 1f)) / 2f
-                            val maxPanY = (viewportSize.height * (nextZoom - 1f)) / 2f
-                            panOffset = Offset(
-                                x = (panOffset.x + pan.x).coerceIn(-maxPanX, maxPanX),
-                                y = (panOffset.y + pan.y).coerceIn(-maxPanY, maxPanY)
-                            )
-                        } else {
-                            panOffset = Offset.Zero
-                        }
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressedCount = event.changes.count { it.pressed }
+                            if (pressedCount >= 2) {
+                                val gestureZoom = event.calculateZoom()
+                                val pan = event.calculatePan()
+                                if (gestureZoom != 1f || pan != Offset.Zero) {
+                                    val nextZoom = (currentZoomState * gestureZoom).coerceIn(0.5f, 4.0f)
+                                    zoom = nextZoom
+                                    if (nextZoom > 1.02f) {
+                                        val vp = currentViewportState
+                                        val maxPanX = (vp.width * (nextZoom - 1f)) / 2f
+                                        val maxPanY = (vp.height * (nextZoom - 1f)) / 2f
+                                        panOffset = Offset(
+                                            x = (currentPanState.x + pan.x).coerceIn(-maxPanX, maxPanX),
+                                            y = (currentPanState.y + pan.y).coerceIn(-maxPanY, maxPanY)
+                                        )
+                                    } else {
+                                        panOffset = Offset.Zero
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                }
+                            } else if (pressedCount == 1 && currentZoomState > 1.02f && currentActiveToolState == EditorToolMode.VIEW) {
+                                val change = event.changes.firstOrNull { it.pressed }
+                                if (change != null && !change.isConsumed) {
+                                    val pan = change.positionChange()
+                                    if (pan != Offset.Zero) {
+                                        val z = currentZoomState
+                                        val vp = currentViewportState
+                                        val maxPanX = (vp.width * (z - 1f)) / 2f
+                                        val maxPanY = (vp.height * (z - 1f)) / 2f
+                                        panOffset = Offset(
+                                            x = (currentPanState.x + pan.x).coerceIn(-maxPanX, maxPanX),
+                                            y = (currentPanState.y + pan.y).coerceIn(-maxPanY, maxPanY)
+                                        )
+                                        change.consume()
+                                    }
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
                     }
                 }
         ) {
@@ -1001,8 +1082,8 @@ fun PdfEditorScreen(
                             .pointerInput(activeTool, isFullscreen, pageBoxSize, currentPage, selectedSignatureForPlace) {
                                 detectTapGestures(
                                     onDoubleTap = {
-                                        if (activeTool == EditorToolMode.VIEW) {
-                                            updateZoom(if (zoom > 1.3f) 1.0f else 2.0f)
+                                        if (currentActiveToolState == EditorToolMode.VIEW) {
+                                            updateZoom(if (currentZoomState > 1.3f) 1.0f else 2.0f)
                                         }
                                     },
                                     onTap = { tapOffset ->
@@ -1501,11 +1582,14 @@ fun PdfEditorScreen(
                 ListItem(
                     headlineContent = { Text("Simpan") },
                     supportingContent = {
+                        val folderLabel = remember(originalFile.absolutePath) {
+                            pdfEngine.formatDisplayFolder(originalFile)
+                        }
                         Text(
                             if (hasUnsavedChanges) {
-                                "Simpan semua perubahan ke ${originalFile.name}"
+                                "Simpan ke $folderLabel (${originalFile.name})"
                             } else {
-                                "Belum ada perubahan baru pada dokumen ini"
+                                "Belum ada perubahan baru ($folderLabel)"
                             }
                         )
                     },
@@ -1549,6 +1633,9 @@ fun PdfEditorScreen(
     if (showSaveAsDialog) {
         SaveAsDialog(
             defaultBaseName = originalFile.nameWithoutExtension,
+            folderPreview = { dest ->
+                pdfEngine.formatDisplayFolder(pdfEngine.resolveSaveDirectory(originalFile, dest))
+            },
             isSaving = isSavingFile,
             onDismiss = { showSaveAsDialog = false },
             onConfirm = { req ->
@@ -1560,28 +1647,36 @@ fun PdfEditorScreen(
                             password = currentPassword,
                             outputName = req.fileName,
                             version = req.pdfVersion,
-                            destination = req.destination
+                            destination = req.destination,
+                            originalSourceFile = originalFile
                         )
                         SaveFormatCategory.WORD -> pdfEngine.convertPdfToWordVersion(
                             sourceFile = activeFile,
                             password = currentPassword,
                             outputName = req.fileName,
                             version = req.wordVersion,
-                            destination = req.destination
+                            destination = req.destination,
+                            originalSourceFile = originalFile
                         )
                         SaveFormatCategory.DOCS -> pdfEngine.convertPdfToDocsVersion(
                             sourceFile = activeFile,
                             password = currentPassword,
                             outputName = req.fileName,
                             version = req.docsVersion,
-                            destination = req.destination
+                            destination = req.destination,
+                            originalSourceFile = originalFile
                         )
                     }
                     isSavingFile = false
                     result.onSuccess { outFile ->
                         showSaveAsDialog = false
                         onDocumentsChanged()
-                        showToast("Tersimpan: ${outFile.name} (${req.activeVersionLabel})")
+                        val folderLabel = pdfEngine.formatDisplayFolder(outFile)
+                        Toast.makeText(
+                            context,
+                            "Tersimpan: ${outFile.name} di $folderLabel",
+                            Toast.LENGTH_LONG
+                        ).show()
                         localExportResult = ExportResultState(
                             title = "Tersimpan (${req.activeVersionLabel})",
                             files = listOf(outFile),
@@ -1599,6 +1694,132 @@ fun PdfEditorScreen(
         ExportResultDialog(
             state = state,
             onDismiss = { localExportResult = null }
+        )
+    }
+
+    if (showMergePickerDialog) {
+        FileExplorerPickerDialog(
+            title = "Pilih PDF untuk Digabungkan",
+            subtitle = "Halaman dari PDF terpilih akan digabungkan ke ${originalFile.name}",
+            allowWordDocs = false,
+            pdfEngine = pdfEngine,
+            storageVolumes = storageVolumes,
+            externalTreeUri = externalTreeUri,
+            externalTreeName = externalTreeName,
+            onRequestStoragePermission = onRequestStoragePermission,
+            onOpenSystemPicker = {
+                showMergePickerDialog = false
+                runCatching {
+                    mergeSystemPickerLauncher.launch(arrayOf("application/pdf"))
+                }
+            },
+            onSelectDocument = { doc ->
+                showMergePickerDialog = false
+                mergeAfterCurrentPage = false
+                pendingMergeDoc = doc
+            },
+            onDismiss = { showMergePickerDialog = false }
+        )
+    }
+
+    pendingMergeDoc?.let { mergeDoc ->
+        AlertDialog(
+            onDismissRequest = { if (!isMergingInEditor) pendingMergeDoc = null },
+            title = { Text("Gabungkan PDF") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "Sisipkan halaman dari \"${mergeDoc.name}\" ke dalam \"${originalFile.name}\".",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "Posisi penyisipan:",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !mergeAfterCurrentPage,
+                            onClick = { mergeAfterCurrentPage = false },
+                            label = { Text("Di Akhir Dokumen") }
+                        )
+                        FilterChip(
+                            selected = mergeAfterCurrentPage,
+                            onClick = { mergeAfterCurrentPage = true },
+                            label = { Text("Setelah Hal ${currentPage + 1}") }
+                        )
+                    }
+                    if (isMergingInEditor) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Menggabungkan halaman...", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isMergingInEditor,
+                    onClick = {
+                        isMergingInEditor = true
+                        val targetDoc = mergeDoc
+                        val afterPage = if (mergeAfterCurrentPage) currentPage else null
+                        scope.launch {
+                            var tempCopy: File? = null
+                            try {
+                                val insertFile = if (targetDoc.path.startsWith("content://")) {
+                                    val tmp = withContext(Dispatchers.IO) {
+                                        val f = File(context.cacheDir, "pdroidf_merge_in_${System.currentTimeMillis()}.pdf")
+                                        context.contentResolver.openInputStream(Uri.parse(targetDoc.path))?.use { input ->
+                                            f.outputStream().use { output -> input.copyTo(output) }
+                                        } ?: error("Tidak dapat membaca berkas PDF yang dipilih.")
+                                        f
+                                    }
+                                    tempCopy = tmp
+                                    tmp
+                                } else {
+                                    File(targetDoc.path)
+                                }
+                                val targetDraft = ensureWorkingFile()
+                                pdfEngine.insertPdfIntoDocument(
+                                    targetFile = targetDraft,
+                                    targetPassword = currentPassword,
+                                    insertFile = insertFile,
+                                    insertPassword = null,
+                                    insertAfterPageIndex = afterPage
+                                ).onSuccess {
+                                    hasUnsavedChanges = true
+                                    renderVersion++
+                                    pendingMergeDoc = null
+                                    showToast("PDF berhasil digabungkan! Klik tombol Disket untuk menyimpan.")
+                                }.onFailure {
+                                    showToast(it.message ?: "Gagal menggabungkan PDF.")
+                                }
+                            } catch (e: Exception) {
+                                showToast(e.message ?: "Gagal membaca PDF yang dipilih.")
+                            } finally {
+                                tempCopy?.let { f ->
+                                    withContext(Dispatchers.IO) { runCatching { f.delete() } }
+                                }
+                                isMergingInEditor = false
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("editor_merge_confirm")
+                ) {
+                    Text("Gabungkan")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isMergingInEditor,
+                    onClick = { pendingMergeDoc = null }
+                ) {
+                    Text("Batal")
+                }
+            }
         )
     }
 
@@ -1806,6 +2027,12 @@ private fun PdfContinuousScrollViewer(
     modifier: Modifier = Modifier
 ) {
     val hScrollState = rememberScrollState()
+    val currentZoom by rememberUpdatedState(zoom)
+    val currentOnUpdateZoom by rememberUpdatedState(onUpdateZoom)
+    val currentIsFullscreen by rememberUpdatedState(isFullscreen)
+    val currentOnToggleHud by rememberUpdatedState(onToggleFullscreenHud)
+    var livePinchFactor by remember { mutableFloatStateOf(1f) }
+
     LaunchedEffect(zoom) {
         if (zoom <= 1.02f && hScrollState.value != 0) {
             hScrollState.scrollTo(0)
@@ -1816,27 +2043,41 @@ private fun PdfContinuousScrollViewer(
         modifier = modifier
             .background(MaterialTheme.colorScheme.surfaceContainerLowest)
             .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        if (event.changes.count { it.pressed } >= 2) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    var isPinching = false
+                    var accumulatedFactor = 1f
+                    do {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount >= 2) {
+                            isPinching = true
                             val zoomChange = event.calculateZoom()
                             if (zoomChange != 1f) {
-                                onUpdateZoom(zoom * zoomChange)
-                                event.changes.forEach { it.consume() }
+                                val nextTotal = (currentZoom * accumulatedFactor * zoomChange).coerceIn(0.5f, 4.0f)
+                                accumulatedFactor = nextTotal / currentZoom.coerceAtLeast(0.5f)
+                                livePinchFactor = accumulatedFactor
                             }
+                            event.changes.forEach { it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                    if (isPinching) {
+                        val committed = (currentZoom * accumulatedFactor).coerceIn(0.5f, 4.0f)
+                        livePinchFactor = 1f
+                        if (committed != currentZoom) {
+                            currentOnUpdateZoom(committed)
                         }
                     }
                 }
             }
-            .pointerInput(isFullscreen) {
+            .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = {
-                        onUpdateZoom(if (zoom > 1.3f) 1.0f else 2.0f)
+                        currentOnUpdateZoom(if (currentZoom > 1.3f) 1.0f else 2.0f)
                     },
                     onTap = {
-                        if (isFullscreen) {
-                            onToggleFullscreenHud()
+                        if (currentIsFullscreen) {
+                            currentOnToggleHud()
                         }
                     }
                 )
@@ -1857,6 +2098,10 @@ private fun PdfContinuousScrollViewer(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = livePinchFactor
+                    scaleY = livePinchFactor
+                }
                 .horizontalScroll(hScrollState, enabled = zoom > 1.02f)
         ) {
             LazyColumn(

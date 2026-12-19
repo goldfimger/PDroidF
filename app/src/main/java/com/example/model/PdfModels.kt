@@ -192,7 +192,8 @@ enum class DocsVersionOption(
 }
 
 enum class SaveDestination(val label: String) {
-    EXPORTS("Folder Ekspor"),
-    WORKSPACE("Ruang Kerja PDroidF")
+    ORIGINAL_FOLDER("Folder Asal"),
+    WORKSPACE("PDroidF"),
+    EXPORTS("Ekspor")
 }
 

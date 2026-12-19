@@ -20,6 +20,7 @@ import com.example.model.ExplorerFilter
 import com.example.model.ExplorerRoot
 import com.example.model.ImageExportFormat
 import com.example.model.PdfDocumentItem
+import com.example.model.SaveDestination
 import com.example.model.SavedSignature
 import com.example.model.SortOption
 import com.example.model.StorageVolumeInfo
@@ -531,6 +532,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _snackbarMessage.value = it.message ?: "Gagal mengekspor gambar."
                 }
             _isBusy.value = false
+        }
+    }
+
+    fun mergePdfDocuments(
+        items: List<PdfDocumentItem>,
+        outputName: String,
+        destination: SaveDestination,
+        onDone: ((Boolean) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val tempCopies = mutableListOf<File>()
+            try {
+                val resolvedSources = mutableListOf<Pair<File, String?>>()
+                var firstRealFile: File? = null
+                for (item in items) {
+                    val direct = File(item.path)
+                    val srcFile = if (direct.exists() && direct.canRead()) {
+                        direct
+                    } else if (item.uriString != null) {
+                        val tmp = withContext(Dispatchers.IO) {
+                            val f = File(getApplication<Application>().cacheDir, "merge_src_${System.currentTimeMillis()}_${item.name}")
+                            getApplication<Application>().contentResolver.openInputStream(Uri.parse(item.uriString))?.use { input ->
+                                java.io.FileOutputStream(f).use { output -> input.copyTo(output) }
+                            }
+                            f
+                        }
+                        tempCopies.add(tmp)
+                        tmp
+                    } else {
+                        direct
+                    }
+                    if (firstRealFile == null && !srcFile.absolutePath.startsWith(getApplication<Application>().cacheDir.absolutePath)) {
+                        firstRealFile = srcFile
+                    }
+                    resolvedSources.add(srcFile to null)
+                }
+                pdfEngine.mergePdfFiles(
+                    sources = resolvedSources,
+                    outputName = outputName,
+                    destination = destination,
+                    originalSourceFile = firstRealFile
+                ).onSuccess { out ->
+                    refreshDocuments()
+                    val folderLabel = pdfEngine.formatDisplayFolder(out)
+                    _exportResult.value = ExportResultState(
+                        title = "Penggabungan PDF Selesai",
+                        files = listOf(out),
+                        mimeType = "application/pdf"
+                    )
+                    _snackbarMessage.value = "Tersimpan: ${out.name} di $folderLabel"
+                    onDone?.invoke(true)
+                }.onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "Gagal menggabungkan PDF."
+                    onDone?.invoke(false)
+                }
+            } finally {
+                tempCopies.forEach { runCatching { it.delete() } }
+                _isBusy.value = false
+            }
         }
     }
 
