@@ -157,6 +157,22 @@ private fun PDroidFApp(viewModel: MainViewModel) {
         viewModel.refreshExplorer()
     }
 
+    val openDocForEditorLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importUri(uri) { imported ->
+                if (imported.fileType == DocFileType.PDF) {
+                    navController.navigate(PdfEditorRoute(imported.path, "edit"))
+                } else {
+                    viewModel.convertWordDocsAndOpenPdf(imported) { pdfPath ->
+                        navController.navigate(PdfEditorRoute(pdfPath, "edit"))
+                    }
+                }
+            }
+        }
+    }
+
     val pickImageForOcrLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -318,9 +334,40 @@ private fun PDroidFApp(viewModel: MainViewModel) {
                                     )
 
                                     1 -> ToolsTabScreen(
-                                        documents = documents,
+                                        pdfEngine = viewModel.pdfEngine,
+                                        storageVolumes = storageVolumes,
+                                        externalTreeUri = settings.externalTreeUri,
+                                        externalTreeName = settings.externalTreeName,
+                                        onRequestStoragePermission = {
+                                            runCatching {
+                                                storagePermissionLauncher.launch(
+                                                    viewModel.pdfEngine.createAllFilesAccessIntent()
+                                                )
+                                            }.onFailure {
+                                                viewModel.postMessage("Tidak dapat membuka pengaturan izin penyimpanan.")
+                                            }
+                                        },
+                                        onOpenSystemPickerForEdit = {
+                                            openDocForEditorLauncher.launch(
+                                                arrayOf(
+                                                    "application/pdf",
+                                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                                    "application/msword",
+                                                    "text/plain",
+                                                    "application/rtf"
+                                                )
+                                            )
+                                        },
                                         onOpenDocumentForEdit = { doc ->
-                                            navController.navigate(PdfEditorRoute(doc.path, "edit"))
+                                            if (doc.fileType == DocFileType.PDF) {
+                                                viewModel.openPdfForEditor(doc) { localPath ->
+                                                    navController.navigate(PdfEditorRoute(localPath, "edit"))
+                                                }
+                                            } else {
+                                                viewModel.convertWordDocsAndOpenPdf(doc) { pdfPath ->
+                                                    navController.navigate(PdfEditorRoute(pdfPath, "edit"))
+                                                }
+                                            }
                                         },
                                         onOpenCameraScanner = { navController.navigate(CameraScannerRoute) },
                                         onPickImageForOcr = {

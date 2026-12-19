@@ -122,3 +122,77 @@ data class SearchMatch(
     val snippet: String,
     val occurrenceInPage: Int
 )
+
+enum class SaveFormatCategory(val label: String) {
+    PDF("PDF"),
+    WORD("Word"),
+    DOCS("Docs")
+}
+
+enum class PdfVersionOption(
+    val label: String,
+    val detail: String,
+    val pdfBoxVersion: Float,
+    val extension: String = "pdf",
+    val mimeType: String = "application/pdf"
+) {
+    V1_4("PDF 1.4", "Kompatibel luas (Acrobat 5+)", 1.4f),
+    V1_5("PDF 1.5", "Kompresi objek lebih efisien", 1.5f),
+    V1_6("PDF 1.6", "Standar dokumen modern", 1.6f),
+    V1_7("PDF 1.7", "ISO 32000-1 (Direkomendasikan)", 1.7f)
+}
+
+enum class WordVersionOption(
+    val label: String,
+    val detail: String,
+    val extension: String,
+    val mimeType: String,
+    val compatMode: Int
+) {
+    WORD_2007(
+        "Word 2007/2010 (.docx)",
+        "OOXML compatibilityMode v12",
+        "docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        12
+    ),
+    WORD_2013(
+        "Word 2013/2016 (.docx)",
+        "OOXML compatibilityMode v15",
+        "docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        15
+    ),
+    WORD_365(
+        "Word 2019/365 (.docx)",
+        "Standar terbaru compatibilityMode v16",
+        "docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        16
+    ),
+    WORD_97_2003(
+        "Word 97–2003 (.doc)",
+        "Format RTF kompatibel Word lama",
+        "doc",
+        "application/msword",
+        97
+    )
+}
+
+enum class DocsVersionOption(
+    val label: String,
+    val detail: String,
+    val extension: String,
+    val mimeType: String
+) {
+    DOCS_TXT("Teks Polos (.txt)", "UTF-8 universal dan ringan", "txt", "text/plain"),
+    DOCS_HTML("Docs Web (.html)", "Tata letak terformat untuk Docs/browser", "html", "text/html"),
+    DOCS_RTF("Rich Text (.rtf)", "Kompatibel Google Docs, WordPad & LibreOffice", "rtf", "application/rtf"),
+    DOCS_MD("Markdown (.md)", "Teks terstruktur per halaman", "md", "text/markdown")
+}
+
+enum class SaveDestination(val label: String) {
+    EXPORTS("Folder Ekspor"),
+    WORKSPACE("Ruang Kerja PDroidF")
+}
+

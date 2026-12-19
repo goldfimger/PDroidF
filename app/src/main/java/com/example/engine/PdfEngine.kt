@@ -18,15 +18,19 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Xml
 import com.example.model.DocFileType
+import com.example.model.DocsVersionOption
 import com.example.model.ExplorerEntry
 import com.example.model.ImageExportFormat
 import com.example.model.ImagePlacement
 import com.example.model.PdfDocumentItem
+import com.example.model.PdfVersionOption
+import com.example.model.SaveDestination
 import com.example.model.SavedSignature
 import com.example.model.SearchMatch
 import com.example.model.SignaturePlacement
 import com.example.model.StorageVolumeInfo
 import com.example.model.TextAnnotationDraft
+import com.example.model.WordVersionOption
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
@@ -72,6 +76,7 @@ class PdfEngine(private val context: Context) {
 
     private var cachedRenderPath: String? = null
     private var cachedRenderModified: Long = -1L
+    private var cachedRenderLength: Long = -1L
     private var cachedPfd: ParcelFileDescriptor? = null
     private var cachedNativeRenderer: PdfRenderer? = null
     private var scratchRenderBitmap: Bitmap? = null
@@ -873,14 +878,16 @@ class PdfEngine(private val context: Context) {
         cachedPfd = null
         cachedRenderPath = null
         cachedRenderModified = -1L
+        cachedRenderLength = -1L
         scratchRenderBitmap = null
     }
 
     private fun acquireNativeRendererLocked(file: File): PdfRenderer {
         val path = file.absolutePath
         val mod = file.lastModified()
+        val len = file.length()
         val existing = cachedNativeRenderer
-        if (existing != null && cachedRenderPath == path && cachedRenderModified == mod) {
+        if (existing != null && cachedRenderPath == path && cachedRenderModified == mod && cachedRenderLength == len) {
             return existing
         }
         closeRenderSessionLocked()
@@ -891,6 +898,7 @@ class PdfEngine(private val context: Context) {
             cachedNativeRenderer = renderer
             cachedRenderPath = path
             cachedRenderModified = mod
+            cachedRenderLength = len
             renderer
         } catch (t: Throwable) {
             runCatching { pfd.close() }
@@ -1159,6 +1167,7 @@ class PdfEngine(private val context: Context) {
                 }
                 saveAtomically(doc, file)
             }
+            closeRenderSession()
             file
         }
     }
@@ -1227,6 +1236,7 @@ class PdfEngine(private val context: Context) {
                 }
                 saveAtomically(doc, file)
             }
+            closeRenderSession()
             file
         }
     }
@@ -1302,6 +1312,7 @@ class PdfEngine(private val context: Context) {
                 if (bmp !== rawBmp) bmp.recycle()
                 rawBmp.recycle()
             }
+            closeRenderSession()
             file
         }
     }
@@ -1321,6 +1332,7 @@ class PdfEngine(private val context: Context) {
                 doc.protect(policy)
                 saveAtomically(doc, file)
             }
+            closeRenderSession()
             file
         }
     }
@@ -1333,9 +1345,102 @@ class PdfEngine(private val context: Context) {
                     doc.isAllSecurityToBeRemoved = true
                     saveAtomically(doc, file)
                 }
+                closeRenderSession()
                 file
             }
         }
+
+    suspend fun overwriteFileFromDraft(draftFile: File, targetFile: File): Result<File> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ensureInit()
+                val parent = targetFile.parentFile ?: documentsDir
+                if (!parent.exists()) parent.mkdirs()
+                val temp = File(parent, ".save_${System.currentTimeMillis()}_${targetFile.name}")
+                draftFile.copyTo(temp, overwrite = true)
+                if (targetFile.exists()) {
+                    targetFile.delete()
+                }
+                if (!temp.renameTo(targetFile)) {
+                    temp.copyTo(targetFile, overwrite = true)
+                    temp.delete()
+                }
+                closeRenderSession()
+                targetFile
+            }
+        }
+
+    suspend fun savePdfWithVersion(
+        sourceFile: File,
+        password: String?,
+        outputName: String,
+        version: PdfVersionOption,
+        destination: SaveDestination
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureInit()
+            val targetDir = if (destination == SaveDestination.WORKSPACE) documentsDir else exportsDir
+            val safeName = sanitizeFileName(outputName, version.extension)
+            val dest = uniqueFile(targetDir, safeName)
+            loadPdfDocument(sourceFile, password).use { doc ->
+                doc.version = version.pdfBoxVersion
+                doc.save(dest)
+            }
+            dest
+        }
+    }
+
+    suspend fun convertPdfToWordVersion(
+        sourceFile: File,
+        password: String?,
+        outputName: String,
+        version: WordVersionOption,
+        destination: SaveDestination
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureInit()
+            val pages = extractAllPagesText(sourceFile, password).getOrThrow()
+            val targetDir = if (destination == SaveDestination.WORKSPACE) documentsDir else exportsDir
+            val safeName = sanitizeFileName(outputName, version.extension)
+            val dest = uniqueFile(targetDir, safeName)
+            val title = outputName.ifBlank { sourceFile.nameWithoutExtension }
+            if (version == WordVersionOption.WORD_97_2003) {
+                writeRtfDocument(dest, title, pages)
+            } else {
+                writeSimpleDocx(dest, title, pages, compatMode = version.compatMode)
+            }
+            dest
+        }
+    }
+
+    suspend fun convertPdfToDocsVersion(
+        sourceFile: File,
+        password: String?,
+        outputName: String,
+        version: DocsVersionOption,
+        destination: SaveDestination
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureInit()
+            val pages = extractAllPagesText(sourceFile, password).getOrThrow()
+            val targetDir = if (destination == SaveDestination.WORKSPACE) documentsDir else exportsDir
+            val safeName = sanitizeFileName(outputName, version.extension)
+            val dest = uniqueFile(targetDir, safeName)
+            val title = outputName.ifBlank { sourceFile.nameWithoutExtension }
+            when (version) {
+                DocsVersionOption.DOCS_TXT -> {
+                    val combined = pages.mapIndexed { idx, txt ->
+                        "--- Halaman ${idx + 1} ---\n$txt"
+                    }.joinToString("\n\n")
+                    dest.writeText(combined, Charsets.UTF_8)
+                }
+                DocsVersionOption.DOCS_HTML -> writeHtmlDocument(dest, title, pages)
+                DocsVersionOption.DOCS_RTF -> writeRtfDocument(dest, title, pages)
+                DocsVersionOption.DOCS_MD -> writeMarkdownDocument(dest, title, pages)
+            }
+            dest
+        }
+    }
 
     suspend fun exportToPdfCopy(
         sourceFile: File,
@@ -1471,18 +1576,31 @@ class PdfEngine(private val context: Context) {
         }
     }
 
-    private fun writeSimpleDocx(dest: File, title: String, pages: List<String>) {
+    private fun writeSimpleDocx(dest: File, title: String, pages: List<String>, compatMode: Int = 16) {
         val contentTypes = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
 </Types>"""
 
         val rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
 </Relationships>"""
+
+        val docRels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+</Relationships>"""
+
+        val settingsXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:compat>
+    <w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="$compatMode"/>
+  </w:compat>
+</w:settings>"""
 
         val bodyXml = buildString {
             append("""<w:p><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>""")
@@ -1516,10 +1634,89 @@ class PdfEngine(private val context: Context) {
             zip.write(rels.toByteArray(Charsets.UTF_8))
             zip.closeEntry()
 
+            zip.putNextEntry(ZipEntry("word/_rels/document.xml.rels"))
+            zip.write(docRels.toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+
+            zip.putNextEntry(ZipEntry("word/settings.xml"))
+            zip.write(settingsXml.toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+
             zip.putNextEntry(ZipEntry("word/document.xml"))
             zip.write(documentXml.toByteArray(Charsets.UTF_8))
             zip.closeEntry()
         }
+    }
+
+    private fun escapeRtf(input: String): String = buildString(input.length + 16) {
+        for (ch in input) {
+            when {
+                ch == '\\' -> append("\\\\")
+                ch == '{' -> append("\\{")
+                ch == '}' -> append("\\}")
+                ch == '\r' -> {}
+                ch == '\n' -> append("\\par\n")
+                ch.code in 32..126 -> append(ch)
+                else -> append("\\u${ch.code}?")
+            }
+        }
+    }
+
+    private fun writeRtfDocument(dest: File, title: String, pages: List<String>) {
+        val sb = StringBuilder()
+        sb.append("{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Calibri;}{\\f1 Arial;}}\n")
+        sb.append("\\f0\\fs32\\b ").append(escapeRtf(title)).append("\\b0\\fs22\\par\\par\n")
+        pages.forEachIndexed { idx, pageText ->
+            sb.append("\\b Halaman ${idx + 1}\\b0\\par\n")
+            val body = pageText.ifBlank { "(Halaman tanpa teks — gunakan OCR untuk halaman pindaian)" }
+            sb.append(escapeRtf(body)).append("\\par\\par\n")
+        }
+        sb.append("}")
+        dest.writeText(sb.toString(), Charsets.UTF_8)
+    }
+
+    private fun writeHtmlDocument(dest: File, title: String, pages: List<String>) {
+        val sb = StringBuilder()
+        sb.append(
+            """<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>${escapeXml(title)}</title>
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 820px; margin: 24px auto; padding: 0 20px; color: #1b1b1f; line-height: 1.6; }
+h1 { font-size: 1.6rem; border-bottom: 2px solid #b3261e; padding-bottom: 8px; }
+section { margin: 24px 0; padding: 16px; border: 1px solid #e0e0e0; border-radius: 10px; }
+h2 { font-size: 1rem; color: #b3261e; margin-top: 0; }
+p { margin: 6px 0; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>${escapeXml(title)}</h1>
+"""
+        )
+        pages.forEachIndexed { idx, pageText ->
+            sb.append("<section><h2>Halaman ${idx + 1}</h2>")
+            val lines = pageText.ifBlank { "(Halaman tanpa teks — gunakan OCR untuk halaman pindaian)" }.split("\n")
+            lines.forEach { line ->
+                sb.append("<p>").append(escapeXml(line)).append("</p>\n")
+            }
+            sb.append("</section>\n")
+        }
+        sb.append("</body></html>")
+        dest.writeText(sb.toString(), Charsets.UTF_8)
+    }
+
+    private fun writeMarkdownDocument(dest: File, title: String, pages: List<String>) {
+        val sb = StringBuilder()
+        sb.append("# ").append(title).append("\n\n")
+        pages.forEachIndexed { idx, pageText ->
+            sb.append("## Halaman ").append(idx + 1).append("\n\n")
+            sb.append(pageText.ifBlank { "_(Halaman tanpa teks — gunakan OCR untuk halaman pindaian)_" })
+            sb.append("\n\n---\n\n")
+        }
+        dest.writeText(sb.toString(), Charsets.UTF_8)
     }
 
     private fun extractDocxParagraphs(docxFile: File): List<String> {

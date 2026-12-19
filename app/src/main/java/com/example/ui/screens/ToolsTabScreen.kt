@@ -11,26 +11,21 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DocumentScanner
-import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PictureAsPdf
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,8 +36,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.engine.PdfEngine
 import com.example.model.ImageExportFormat
 import com.example.model.PdfDocumentItem
+import com.example.model.StorageVolumeInfo
+import com.example.ui.components.FileExplorerPickerDialog
 import com.example.ui.components.PasswordPromptDialog
 
 private enum class ToolPickerAction {
@@ -58,7 +56,12 @@ private enum class ToolPickerAction {
 
 @Composable
 fun ToolsTabScreen(
-    documents: List<PdfDocumentItem>,
+    pdfEngine: PdfEngine,
+    storageVolumes: List<StorageVolumeInfo>,
+    externalTreeUri: String?,
+    externalTreeName: String?,
+    onRequestStoragePermission: () -> Unit,
+    onOpenSystemPickerForEdit: () -> Unit,
     onOpenDocumentForEdit: (PdfDocumentItem) -> Unit,
     onOpenCameraScanner: () -> Unit,
     onPickImageForOcr: () -> Unit,
@@ -195,47 +198,48 @@ fun ToolsTabScreen(
     }
 
     pendingAction?.let { action ->
-        AlertDialog(
-            onDismissRequest = { pendingAction = null },
-            title = { Text("Pilih Dokumen") },
-            text = {
-                if (documents.isEmpty()) {
-                    Text("Belum ada dokumen di ruang kerja. Impor atau buat PDF di tab Dokumen terlebih dahulu.")
-                } else {
-                    LazyColumn(modifier = Modifier.height(280.dp)) {
-                        items(documents, key = { it.id }) { doc ->
-                            ListItem(
-                                headlineContent = { Text(doc.name) },
-                                supportingContent = { Text("${doc.pageCount} halaman") },
-                                leadingContent = {
-                                    Icon(Icons.Rounded.PictureAsPdf, contentDescription = null)
-                                },
-                                modifier = Modifier.padding(vertical = 2.dp),
-                                trailingContent = {
-                                    TextButton(onClick = {
-                                        pendingAction = null
-                                        when (action) {
-                                            ToolPickerAction.OPEN_EDITOR -> onOpenDocumentForEdit(doc)
-                                            ToolPickerAction.OCR_PDF -> onRunOcrOnDocument(doc)
-                                            ToolPickerAction.CONVERT_DOCX -> onConvertToDocx(doc)
-                                            ToolPickerAction.CONVERT_TXT -> onConvertToTxt(doc)
-                                            ToolPickerAction.EXPORT_PNG -> onExportImages(doc, ImageExportFormat.PNG)
-                                            ToolPickerAction.EXPORT_JPG -> onExportImages(doc, ImageExportFormat.JPG)
-                                            ToolPickerAction.EXPORT_PDF -> onExportPdfCopy(doc)
-                                            ToolPickerAction.LOCK_PDF -> docForPasswordLock = doc
-                                        }
-                                    }) {
-                                        Text("Pilih")
-                                    }
-                                }
-                            )
-                        }
-                    }
+        val pickerTitle = when (action) {
+            ToolPickerAction.OPEN_EDITOR -> "Pilih Dokumen untuk Diedit"
+            ToolPickerAction.OCR_PDF -> "Pilih PDF untuk OCR"
+            ToolPickerAction.CONVERT_DOCX -> "Pilih PDF ke Word"
+            ToolPickerAction.CONVERT_TXT -> "Pilih PDF ke Teks"
+            ToolPickerAction.EXPORT_PNG -> "Pilih PDF ke PNG"
+            ToolPickerAction.EXPORT_JPG -> "Pilih PDF ke JPG"
+            ToolPickerAction.EXPORT_PDF -> "Pilih PDF untuk Diekspor"
+            ToolPickerAction.LOCK_PDF -> "Pilih PDF untuk Dikunci"
+        }
+        val pickerSubtitle = if (action == ToolPickerAction.OPEN_EDITOR) {
+            "Jelajahi folder untuk memilih PDF, Word, atau Docs"
+        } else {
+            "Jelajahi folder untuk memilih berkas PDF"
+        }
+        FileExplorerPickerDialog(
+            title = pickerTitle,
+            subtitle = pickerSubtitle,
+            allowWordDocs = action == ToolPickerAction.OPEN_EDITOR,
+            pdfEngine = pdfEngine,
+            storageVolumes = storageVolumes,
+            externalTreeUri = externalTreeUri,
+            externalTreeName = externalTreeName,
+            onRequestStoragePermission = onRequestStoragePermission,
+            onOpenSystemPicker = {
+                pendingAction = null
+                onOpenSystemPickerForEdit()
+            },
+            onSelectDocument = { doc ->
+                pendingAction = null
+                when (action) {
+                    ToolPickerAction.OPEN_EDITOR -> onOpenDocumentForEdit(doc)
+                    ToolPickerAction.OCR_PDF -> onRunOcrOnDocument(doc)
+                    ToolPickerAction.CONVERT_DOCX -> onConvertToDocx(doc)
+                    ToolPickerAction.CONVERT_TXT -> onConvertToTxt(doc)
+                    ToolPickerAction.EXPORT_PNG -> onExportImages(doc, ImageExportFormat.PNG)
+                    ToolPickerAction.EXPORT_JPG -> onExportImages(doc, ImageExportFormat.JPG)
+                    ToolPickerAction.EXPORT_PDF -> onExportPdfCopy(doc)
+                    ToolPickerAction.LOCK_PDF -> docForPasswordLock = doc
                 }
             },
-            confirmButton = {
-                TextButton(onClick = { pendingAction = null }) { Text("Tutup") }
-            }
+            onDismiss = { pendingAction = null }
         )
     }
 

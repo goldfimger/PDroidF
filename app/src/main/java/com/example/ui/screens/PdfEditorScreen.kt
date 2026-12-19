@@ -4,6 +4,7 @@ import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -66,6 +67,8 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.SaveAs
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
@@ -132,12 +135,16 @@ import com.example.engine.PdfWrongPasswordException
 import com.example.model.ImageExportFormat
 import com.example.model.ImagePlacement
 import com.example.model.PdfDocumentItem
+import com.example.model.SaveFormatCategory
 import com.example.model.SavedSignature
 import com.example.model.SearchMatch
 import com.example.model.SignaturePlacement
 import com.example.model.TextAnnotationDraft
 import com.example.model.ViewerMode
+import com.example.ui.ExportResultState
+import com.example.ui.components.ExportResultDialog
 import com.example.ui.components.PasswordPromptDialog
+import com.example.ui.components.SaveAsDialog
 import com.example.ui.components.SignaturePadDialog
 import com.example.ui.components.ZoomControlBar
 import kotlinx.coroutines.Dispatchers
@@ -177,14 +184,18 @@ fun PdfEditorScreen(
     onDocumentsChanged: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
-    val file = remember(filePath) { File(filePath) }
-    val docItem = remember(filePath) {
+    val originalFile = remember(filePath) { File(filePath) }
+    var workingFilePath by remember(filePath) { mutableStateOf<String?>(null) }
+    var hasUnsavedChanges by remember(filePath) { mutableStateOf(false) }
+    val activeFile = remember(filePath, workingFilePath) { File(workingFilePath ?: filePath) }
+    val activeFilePath = activeFile.absolutePath
+    val docItem = remember(filePath, workingFilePath) {
         PdfDocumentItem(
-            id = file.absolutePath,
-            name = file.name,
-            path = file.absolutePath,
-            sizeBytes = file.length(),
-            lastModified = file.lastModified(),
+            id = originalFile.absolutePath,
+            name = originalFile.name,
+            path = activeFile.absolutePath,
+            sizeBytes = activeFile.length(),
+            lastModified = activeFile.lastModified(),
             pageCount = 1,
             isEncrypted = false,
             fileType = com.example.model.DocFileType.PDF
@@ -194,6 +205,22 @@ fun PdfEditorScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val view = LocalView.current
+
+    fun showToast(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+
+    suspend fun ensureWorkingFile(): File {
+        val existing = workingFilePath?.let { File(it) }
+        if (existing != null && existing.exists()) return existing
+        val draft = withContext(Dispatchers.IO) {
+            val tmp = File(context.cacheDir, "pdroidf_draft_${System.currentTimeMillis()}_${originalFile.name}")
+            originalFile.copyTo(tmp, overwrite = true)
+            tmp
+        }
+        workingFilePath = draft.absolutePath
+        return draft
+    }
 
     var currentPassword by remember { mutableStateOf<String?>(null) }
     var needsPasswordPrompt by remember { mutableStateOf(false) }
@@ -278,7 +305,7 @@ fun PdfEditorScreen(
                         }
                         if (decoded == null) {
                             withContext(Dispatchers.IO) { runCatching { cached.delete() } }
-                            onShowMessage("Gagal membaca file gambar.")
+                            showToast("Gagal membaca file gambar.")
                             return@onSuccess
                         }
                         val oldPath = pendingImageCachePath
@@ -301,17 +328,55 @@ fun PdfEditorScreen(
                         activeTool = EditorToolMode.PLACE_IMAGE
                     }
                     .onFailure {
-                        onShowMessage(it.message ?: "Gagal memuat gambar.")
+                        showToast(it.message ?: "Gagal memuat gambar.")
                     }
             }
         }
     }
 
-    DisposableEffect(Unit) {
+    // Save / Save As / Unsaved Exit state
+    var showSaveMenuSheet by remember { mutableStateOf(false) }
+    var showSaveAsDialog by remember { mutableStateOf(false) }
+    var showUnsavedExitDialog by remember { mutableStateOf(false) }
+    var isSavingFile by remember { mutableStateOf(false) }
+    var localExportResult by remember { mutableStateOf<ExportResultState?>(null) }
+
+    fun saveDraftToOriginal(exitAfterSave: Boolean = false) {
+        val draftPath = workingFilePath
+        if (draftPath == null || !hasUnsavedChanges) {
+            showToast("Tidak ada perubahan baru untuk disimpan.")
+            if (exitAfterSave) onBack()
+            return
+        }
+        if (isSavingFile) return
+        isSavingFile = true
+        scope.launch {
+            val draftFile = File(draftPath)
+            pdfEngine.overwriteFileFromDraft(draftFile, originalFile)
+                .onSuccess {
+                    hasUnsavedChanges = false
+                    renderVersion++
+                    onDocumentsChanged()
+                    showToast("Perubahan disimpan ke ${originalFile.name}")
+                    isSavingFile = false
+                    if (exitAfterSave) onBack()
+                }
+                .onFailure {
+                    isSavingFile = false
+                    showToast(it.message ?: "Gagal menyimpan perubahan.")
+                }
+        }
+    }
+
+    DisposableEffect(filePath) {
         onDispose {
-            val stale = pendingImageCachePath
-            if (stale != null) {
-                runCatching { File(stale).delete() }
+            val staleImg = pendingImageCachePath
+            if (staleImg != null) {
+                runCatching { File(staleImg).delete() }
+            }
+            val staleDraft = workingFilePath
+            if (staleDraft != null) {
+                runCatching { File(staleDraft).delete() }
             }
         }
     }
@@ -326,12 +391,17 @@ fun PdfEditorScreen(
     var showSetPasswordDialog by remember { mutableStateOf(false) }
     var showRemovePasswordDialog by remember { mutableStateOf(false) }
 
-    BackHandler {
+    fun requestExit() {
         when {
             isFullscreen -> isFullscreen = false
             activeTool == EditorToolMode.PLACE_IMAGE && pendingImageBitmap != null -> clearPendingImage()
+            hasUnsavedChanges -> showUnsavedExitDialog = true
             else -> onBack()
         }
+    }
+
+    BackHandler {
+        requestExit()
     }
 
     // Immersive Fullscreen System Bars Controller
@@ -356,10 +426,10 @@ fun PdfEditorScreen(
     }
 
     val scrollListState = rememberLazyListState()
-    val pageCache = remember(filePath, currentPassword, renderVersion) {
+    val pageCache = remember(activeFilePath, currentPassword, renderVersion) {
         LruCache<Int, ImageBitmap>(12)
     }
-    var pageRatios by remember(filePath, currentPassword, renderVersion) {
+    var pageRatios by remember(activeFilePath, currentPassword, renderVersion) {
         mutableStateOf<List<Float>>(emptyList())
     }
     var scrollToPageTrigger by remember { mutableIntStateOf(0) }
@@ -373,8 +443,8 @@ fun PdfEditorScreen(
     }
 
     // Load page count & lightweight aspect ratios once per document / password / edit version
-    LaunchedEffect(filePath, currentPassword, renderVersion) {
-        val metaResult = pdfEngine.getPageMetadataAndRatios(file, currentPassword)
+    LaunchedEffect(activeFilePath, currentPassword, renderVersion) {
+        val metaResult = pdfEngine.getPageMetadataAndRatios(activeFile, currentPassword)
         metaResult.onSuccess { (count, ratios) ->
             pageCount = count
             pageRatios = ratios
@@ -386,7 +456,7 @@ fun PdfEditorScreen(
                 passwordPromptMessage = err.message ?: "Masukkan kata sandi."
                 needsPasswordPrompt = true
             } else {
-                onShowMessage(err.message ?: "Gagal membuka dokumen PDF.")
+                showToast(err.message ?: "Gagal membuka dokumen PDF.")
             }
         }
         if (viewerMode != ViewerMode.EDIT) {
@@ -395,12 +465,12 @@ fun PdfEditorScreen(
     }
 
     // Render single-page bitmap only when in Edit Mode
-    LaunchedEffect(filePath, currentPage, currentPassword, renderVersion, viewerMode) {
+    LaunchedEffect(activeFilePath, currentPage, currentPassword, renderVersion, viewerMode) {
         if (viewerMode == ViewerMode.EDIT) {
             isLoadingPage = true
             val safePage = currentPage.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
             pdfEngine.renderPageBitmap(
-                file = file,
+                file = activeFile,
                 pageIndex = safePage,
                 password = currentPassword,
                 renderScale = 1.9f,
@@ -415,7 +485,7 @@ fun PdfEditorScreen(
                     passwordPromptMessage = err.message ?: "Masukkan kata sandi."
                     needsPasswordPrompt = true
                 } else {
-                    onShowMessage(err.message ?: "Gagal merender halaman.")
+                    showToast(err.message ?: "Gagal merender halaman.")
                 }
             }
             isLoadingPage = false
@@ -423,7 +493,7 @@ fun PdfEditorScreen(
     }
 
     // Keep currentPage synced with scroll position + silently prefetch neighbors ONLY when scroll settles
-    LaunchedEffect(viewerMode, scrollListState, filePath, currentPassword, renderVersion, pageCount) {
+    LaunchedEffect(viewerMode, scrollListState, activeFilePath, currentPassword, renderVersion, pageCount) {
         if (viewerMode != ViewerMode.EDIT) {
             snapshotFlow { scrollListState.isScrollInProgress to scrollListState.firstVisibleItemIndex }
                 .collectLatest { (isScrolling, visibleIdx) ->
@@ -436,7 +506,7 @@ fun PdfEditorScreen(
                         for (idx in neighbors) {
                             if (idx in 0 until pageCount && pageCache.get(idx) == null) {
                                 pdfEngine.renderPageBitmap(
-                                    file = file,
+                                    file = activeFile,
                                     pageIndex = idx,
                                     password = currentPassword,
                                     renderScale = 1.35f,
@@ -482,7 +552,7 @@ fun PdfEditorScreen(
                         title = {
                             Column {
                                 Text(
-                                    text = file.name,
+                                    text = originalFile.name,
                                     style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -500,18 +570,51 @@ fun PdfEditorScreen(
                                                 EditorToolMode.VIEW -> append(" • Mode Edit")
                                             }
                                         }
+                                        if (hasUnsavedChanges) {
+                                            append(" • Belum disimpan")
+                                        }
                                     },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = if (hasUnsavedChanges) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         },
                         navigationIcon = {
-                            IconButton(onClick = onBack) {
+                            IconButton(onClick = { requestExit() }) {
                                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Kembali")
                             }
                         },
                         actions = {
+                            if (viewerMode == ViewerMode.EDIT || hasUnsavedChanges) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    IconButton(
+                                        onClick = { showSaveMenuSheet = true },
+                                        modifier = Modifier.testTag("editor_save_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Save,
+                                            contentDescription = "Simpan & Save As",
+                                            tint = if (hasUnsavedChanges) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
+                                        )
+                                    }
+                                    if (hasUnsavedChanges) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(top = 10.dp, end = 10.dp)
+                                                .size(9.dp)
+                                                .background(MaterialTheme.colorScheme.error, CircleShape)
+                                        )
+                                    }
+                                }
+                            }
+
                             IconButton(
                                 onClick = { showSearchBar = !showSearchBar },
                                 modifier = Modifier.testTag("viewer_search_button")
@@ -602,7 +705,7 @@ fun PdfEditorScreen(
                                     Button(
                                         onClick = {
                                             scope.launch {
-                                                pdfEngine.searchInDocument(file, currentPassword, searchQuery)
+                                                pdfEngine.searchInDocument(activeFile, currentPassword, searchQuery)
                                                     .onSuccess { matches ->
                                                         searchMatches = matches
                                                         activeMatchIdx = 0
@@ -610,7 +713,7 @@ fun PdfEditorScreen(
                                                              currentPage = matches.first().pageIndex
                                                              scrollToPageTrigger++
                                                          } else {
-                                                             onShowMessage("Kata/kalimat tidak ditemukan.")
+                                                             showToast("Kata/kalimat tidak ditemukan.")
                                                          }
                                                      }
                                              }
@@ -690,13 +793,13 @@ fun PdfEditorScreen(
                                     selected = false,
                                     onClick = {
                                         scope.launch {
-                                            pdfEngine.extractAllPagesText(file, currentPassword)
+                                            pdfEngine.extractAllPagesText(activeFile, currentPassword)
                                                 .onSuccess { pages ->
                                                     extractedPageText = pages.getOrElse(currentPage) { "" }
                                                     showPageTextEditor = true
                                                 }
                                                 .onFailure {
-                                                    onShowMessage(it.message ?: "Gagal membaca teks halaman.")
+                                                    showToast(it.message ?: "Gagal membaca teks halaman.")
                                                 }
                                         }
                                     },
@@ -743,6 +846,15 @@ fun PdfEditorScreen(
                                     label = { Text("OCR Halaman") },
                                     leadingIcon = { Icon(Icons.Rounded.DocumentScanner, contentDescription = null, modifier = Modifier.size(18.dp)) },
                                     modifier = Modifier.testTag("chip_ocr_page")
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = false,
+                                    onClick = { showSaveAsDialog = true },
+                                    label = { Text("Save As") },
+                                    leadingIcon = { Icon(Icons.Rounded.SaveAs, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                    modifier = Modifier.testTag("chip_save_as")
                                 )
                             }
                             item {
@@ -814,8 +926,8 @@ fun PdfEditorScreen(
     ) { innerPadding ->
         if (viewerMode != ViewerMode.EDIT) {
             PdfContinuousScrollViewer(
-                file = file,
-                filePath = filePath,
+                file = activeFile,
+                filePath = activeFilePath,
                 currentPassword = currentPassword,
                 renderVersion = renderVersion,
                 pageCount = pageCount,
@@ -912,8 +1024,9 @@ fun PdfEditorScreen(
                                                     val xNorm = (tapOffset.x / pw).coerceIn(0.05f, 0.80f)
                                                     val yNorm = (tapOffset.y / ph).coerceIn(0.10f, 0.88f)
                                                     scope.launch {
+                                                        val targetDraft = ensureWorkingFile()
                                                         pdfEngine.applySignatureToPdf(
-                                                            file = file,
+                                                            file = targetDraft,
                                                             password = currentPassword,
                                                             placement = SignaturePlacement(
                                                                 pageIndex = currentPage,
@@ -924,12 +1037,12 @@ fun PdfEditorScreen(
                                                                 includeTimestampSeal = true
                                                             )
                                                         ).onSuccess {
+                                                            hasUnsavedChanges = true
                                                             activeTool = EditorToolMode.VIEW
                                                             renderVersion++
-                                                            onDocumentsChanged()
-                                                            onShowMessage("Tanda tangan digital berhasil dibubuhkan.")
+                                                            showToast("Tanda tangan diterapkan. Klik tombol Disket untuk menyimpan.")
                                                         }.onFailure {
-                                                            onShowMessage(it.message ?: "Gagal membubuhkan tanda tangan.")
+                                                            showToast(it.message ?: "Gagal membubuhkan tanda tangan.")
                                                         }
                                                     }
                                                 }
@@ -1016,8 +1129,9 @@ fun PdfEditorScreen(
                                 if (isApplyingImage) return@Button
                                 isApplyingImage = true
                                 scope.launch {
+                                    val targetDraft = ensureWorkingFile()
                                     pdfEngine.applyImageToPdf(
-                                        file = file,
+                                        file = targetDraft,
                                         password = currentPassword,
                                         placement = ImagePlacement(
                                             pageIndex = currentPage,
@@ -1028,12 +1142,12 @@ fun PdfEditorScreen(
                                         )
                                     ).onSuccess {
                                         clearPendingImage()
+                                        hasUnsavedChanges = true
                                         renderVersion++
-                                        onDocumentsChanged()
-                                        onShowMessage("Gambar berhasil ditambahkan ke PDF.")
+                                        showToast("Gambar berhasil diterapkan! Klik tombol Disket untuk menyimpan.")
                                     }.onFailure {
                                         isApplyingImage = false
-                                        onShowMessage(it.message ?: "Gagal menambahkan gambar.")
+                                        showToast(it.message ?: "Gagal menerapkan gambar.")
                                     }
                                 }
                             },
@@ -1134,8 +1248,9 @@ fun PdfEditorScreen(
             onConfirm = { text, fontSize, colorArgb, coverBg ->
                 pendingTextTap = null
                 scope.launch {
+                    val targetDraft = ensureWorkingFile()
                     pdfEngine.applyTextEditsToPdf(
-                        file = file,
+                        file = targetDraft,
                         password = currentPassword,
                         edits = listOf(
                             TextAnnotationDraft(
@@ -1150,12 +1265,12 @@ fun PdfEditorScreen(
                             )
                         )
                     ).onSuccess {
+                        hasUnsavedChanges = true
                         activeTool = EditorToolMode.VIEW
                         renderVersion++
-                        onDocumentsChanged()
-                        onShowMessage("Teks berhasil disimpan ke PDF.")
+                        showToast("Teks berhasil diterapkan. Klik tombol Disket untuk menyimpan.")
                     }.onFailure {
-                        onShowMessage(it.message ?: "Gagal menyimpan teks.")
+                        showToast(it.message ?: "Gagal menerapkan teks.")
                     }
                 }
             }
@@ -1189,8 +1304,9 @@ fun PdfEditorScreen(
                     onClick = {
                         showPageTextEditor = false
                         scope.launch {
+                            val targetDraft = ensureWorkingFile()
                             pdfEngine.applyTextEditsToPdf(
-                                file = file,
+                                file = targetDraft,
                                 password = currentPassword,
                                 edits = listOf(
                                     TextAnnotationDraft(
@@ -1205,11 +1321,11 @@ fun PdfEditorScreen(
                                     )
                                 )
                             ).onSuccess {
+                                hasUnsavedChanges = true
                                 renderVersion++
-                                onDocumentsChanged()
-                                onShowMessage("Halaman diperbarui.")
+                                showToast("Teks halaman diperbarui. Klik tombol Disket untuk menyimpan.")
                             }.onFailure {
-                                onShowMessage(it.message ?: "Gagal memperbarui teks.")
+                                showToast(it.message ?: "Gagal memperbarui teks.")
                             }
                         }
                     },
@@ -1241,7 +1357,7 @@ fun PdfEditorScreen(
                             selectedSignatureForPlace = sig
                             showSignaturePickerSheet = false
                             activeTool = EditorToolMode.PLACE_SIGNATURE
-                            onShowMessage("Ketuk area halaman PDF untuk menempelkan tanda tangan.")
+                            showToast("Ketuk area halaman PDF untuk menempelkan tanda tangan.")
                         },
                         shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow
@@ -1289,7 +1405,7 @@ fun PdfEditorScreen(
                 showSignaturePad = false
                 onSaveNewSignature(name, bmp)
                 activeTool = EditorToolMode.PLACE_SIGNATURE
-                onShowMessage("Tanda tangan disimpan! Ketuk halaman PDF untuk menempelkannya.")
+                showToast("Tanda tangan disimpan! Ketuk halaman PDF untuk menempelkannya.")
             }
         )
     }
@@ -1312,23 +1428,23 @@ fun PdfEditorScreen(
                     leadingContent = { Icon(Icons.Rounded.PictureAsPdf, contentDescription = null) },
                     modifier = Modifier.clickable {
                         showToolsMenuSheet = false
-                        onExportPdfCopy(docItem, "${file.nameWithoutExtension}_export.pdf", currentPassword)
+                        showSaveAsDialog = true
                     }
                 )
                 ListItem(
-                    headlineContent = { Text("Konversi ke Word (.docx)") },
+                    headlineContent = { Text("Konversi ke Word (.docx / .doc)") },
                     leadingContent = { Icon(Icons.Rounded.Description, contentDescription = null) },
                     modifier = Modifier.clickable {
                         showToolsMenuSheet = false
-                        onConvertToDocx(docItem, currentPassword)
+                        showSaveAsDialog = true
                     }
                 )
                 ListItem(
-                    headlineContent = { Text("Ekspor Teks Docs (.txt)") },
+                    headlineContent = { Text("Ekspor ke Docs (.txt / .html / .rtf / .md)") },
                     leadingContent = { Icon(Icons.Rounded.Description, contentDescription = null) },
                     modifier = Modifier.clickable {
                         showToolsMenuSheet = false
-                        onConvertToTxt(docItem, currentPassword)
+                        showSaveAsDialog = true
                     }
                 )
                 ListItem(
@@ -1369,6 +1485,161 @@ fun PdfEditorScreen(
         }
     }
 
+    // Save / Save As Bottom Sheet triggered by Floppy Disk button
+    if (showSaveMenuSheet) {
+        ModalBottomSheet(onDismissRequest = { showSaveMenuSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 24.dp)
+            ) {
+                Text(
+                    text = "Simpan Dokumen",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
+                )
+                ListItem(
+                    headlineContent = { Text("Simpan") },
+                    supportingContent = {
+                        Text(
+                            if (hasUnsavedChanges) {
+                                "Simpan semua perubahan ke ${originalFile.name}"
+                            } else {
+                                "Belum ada perubahan baru pada dokumen ini"
+                            }
+                        )
+                    },
+                    leadingContent = {
+                        Icon(
+                            Icons.Rounded.Save,
+                            contentDescription = null,
+                            tint = if (hasUnsavedChanges) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    modifier = Modifier
+                        .testTag("sheet_save_overwrite")
+                        .clickable(enabled = hasUnsavedChanges && !isSavingFile) {
+                            showSaveMenuSheet = false
+                            saveDraftToOriginal(exitAfterSave = false)
+                        }
+                )
+                ListItem(
+                    headlineContent = { Text("Simpan Sebagai (Save As)...") },
+                    supportingContent = {
+                        Text("Pilih format & versi: PDF (1.4–1.7), Word (.docx/.doc), atau Docs")
+                    },
+                    leadingContent = {
+                        Icon(
+                            Icons.Rounded.SaveAs,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    },
+                    modifier = Modifier
+                        .testTag("sheet_save_as")
+                        .clickable(enabled = !isSavingFile) {
+                            showSaveMenuSheet = false
+                            showSaveAsDialog = true
+                        }
+                )
+            }
+        }
+    }
+
+    if (showSaveAsDialog) {
+        SaveAsDialog(
+            defaultBaseName = originalFile.nameWithoutExtension,
+            isSaving = isSavingFile,
+            onDismiss = { showSaveAsDialog = false },
+            onConfirm = { req ->
+                isSavingFile = true
+                scope.launch {
+                    val result = when (req.category) {
+                        SaveFormatCategory.PDF -> pdfEngine.savePdfWithVersion(
+                            sourceFile = activeFile,
+                            password = currentPassword,
+                            outputName = req.fileName,
+                            version = req.pdfVersion,
+                            destination = req.destination
+                        )
+                        SaveFormatCategory.WORD -> pdfEngine.convertPdfToWordVersion(
+                            sourceFile = activeFile,
+                            password = currentPassword,
+                            outputName = req.fileName,
+                            version = req.wordVersion,
+                            destination = req.destination
+                        )
+                        SaveFormatCategory.DOCS -> pdfEngine.convertPdfToDocsVersion(
+                            sourceFile = activeFile,
+                            password = currentPassword,
+                            outputName = req.fileName,
+                            version = req.docsVersion,
+                            destination = req.destination
+                        )
+                    }
+                    isSavingFile = false
+                    result.onSuccess { outFile ->
+                        showSaveAsDialog = false
+                        onDocumentsChanged()
+                        showToast("Tersimpan: ${outFile.name} (${req.activeVersionLabel})")
+                        localExportResult = ExportResultState(
+                            title = "Tersimpan (${req.activeVersionLabel})",
+                            files = listOf(outFile),
+                            mimeType = req.activeMimeType
+                        )
+                    }.onFailure {
+                        showToast(it.message ?: "Gagal menyimpan berkas.")
+                    }
+                }
+            }
+        )
+    }
+
+    localExportResult?.let { state ->
+        ExportResultDialog(
+            state = state,
+            onDismiss = { localExportResult = null }
+        )
+    }
+
+    if (showUnsavedExitDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnsavedExitDialog = false },
+            title = { Text("Perubahan Belum Disimpan") },
+            text = {
+                Text("Anda memiliki perubahan pada ${originalFile.name} yang belum disimpan. Simpan sebelum keluar?")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUnsavedExitDialog = false
+                        saveDraftToOriginal(exitAfterSave = true)
+                    },
+                    modifier = Modifier.testTag("unsaved_save_and_exit")
+                ) {
+                    Text("Simpan")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            showUnsavedExitDialog = false
+                            hasUnsavedChanges = false
+                            onBack()
+                        },
+                        modifier = Modifier.testTag("unsaved_discard_exit")
+                    ) {
+                        Text("Buang")
+                    }
+                    TextButton(onClick = { showUnsavedExitDialog = false }) {
+                        Text("Batal")
+                    }
+                }
+            }
+        )
+    }
+
     if (needsPasswordPrompt) {
         PasswordPromptDialog(
             title = "PDF Terkunci",
@@ -1389,21 +1660,22 @@ fun PdfEditorScreen(
     if (showSetPasswordDialog) {
         PasswordPromptDialog(
             title = "Atur Password PDF",
-            subtitle = "Lindungi ${file.name} dengan enkripsi kata sandi.",
+            subtitle = "Lindungi ${originalFile.name} dengan enkripsi kata sandi.",
             confirmLabel = "Terapkan",
             onDismiss = { showSetPasswordDialog = false },
             onConfirm = { newPw ->
                 showSetPasswordDialog = false
                 scope.launch {
-                    pdfEngine.protectPdfWithPassword(file, currentPassword, newPw)
+                    val targetDraft = ensureWorkingFile()
+                    pdfEngine.protectPdfWithPassword(targetDraft, currentPassword, newPw)
                         .onSuccess {
                             currentPassword = newPw
+                            hasUnsavedChanges = true
                             renderVersion++
-                            onDocumentsChanged()
-                            onShowMessage("Dokumen berhasil dikunci dengan kata sandi.")
+                            showToast("Kata sandi diterapkan. Klik tombol Disket untuk menyimpan.")
                         }
                         .onFailure {
-                            onShowMessage(it.message ?: "Gagal mengunci PDF.")
+                            showToast(it.message ?: "Gagal mengunci PDF.")
                         }
                 }
             }
@@ -1419,15 +1691,16 @@ fun PdfEditorScreen(
             onConfirm = { pw ->
                 showRemovePasswordDialog = false
                 scope.launch {
-                    pdfEngine.removePdfPassword(file, pw)
+                    val targetDraft = ensureWorkingFile()
+                    pdfEngine.removePdfPassword(targetDraft, pw)
                         .onSuccess {
                             currentPassword = null
+                            hasUnsavedChanges = true
                             renderVersion++
-                            onDocumentsChanged()
-                            onShowMessage("Kata sandi berhasil dihapus.")
+                            showToast("Kata sandi dihapus. Klik tombol Disket untuk menyimpan.")
                         }
                         .onFailure {
-                            onShowMessage(it.message ?: "Kata sandi salah.")
+                            showToast(it.message ?: "Kata sandi salah.")
                         }
                 }
             }
